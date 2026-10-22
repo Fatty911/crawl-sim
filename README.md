@@ -26,12 +26,14 @@
 
 ## 工作流
 
+> 仓库配置将主流水线放在 `.cnb.yml`；GitHub `ci.yml` 的 CI job 为 `if: false`，远端运行状态本次未验证。
+
 | 工作流 | 触发 | 作用 |
 |---|---|---|
 | Crawl Unicom / Broadnet / Mobile / Telecom | 定时(每日 2 次) + 手动 | 经 Mihomo 代理抓取，产出 artifact |
 | Merge and Filter | 爬虫完成后 | 合并 4 源、去重、应用发布规则、打 Release |
 | Deploy Pages | Release 后 | 生成静态站点并部署 GitHub Pages |
-| CI | push/PR | py_compile + workflow 语法校验 + 冒烟测试 |
+| CI | 保留 push/PR 声明，job 为 `if: false` | 保留 py_compile + workflow 语法校验 + 冒烟测试定义，但该 GitHub job 不执行 |
 | AI Repair Sim | 手动 + Watchdog | 自发现自修复（OpenCode 生成 patch → 校验 → 评审 → 合入） |
 | Self-Repair Watchdog | 每 30 分钟 | 检测爬虫失败并触发有界 AI 修复 |
 
