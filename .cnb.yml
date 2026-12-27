@@ -187,6 +187,10 @@ main:
       stages:
         - name: 检查代理配置
           script: |
+            if [ "${REPLAY_VERIFIED:-false}" = true ]; then
+              echo "仅重发已验证快照，本次不发起运营商请求"
+              exit 0
+            fi
             if [ -z "$PROXY_SUBSCRIPTIONS" ]; then
               echo "FAIL_STAGE=检查代理配置 reason=no PROXY_SUBSCRIPTIONS"; exit 1
             fi
@@ -200,17 +204,17 @@ main:
         - name: 启动Mihomo代理
           script: |
             set -e
-            # 调优（2026-10-07）：~100s 失败根因=代理订阅/mihomo 启动/测试单点，网络间歇抖动。
-            # 加 3 次重试 + 进度输出（防 CNB 10 分钟无输出强杀）+ 测试 URL 降级。
+            if [ "${REPLAY_VERIFIED:-false}" = true ]; then exit 0; fi
+            # 各源独立进行代理 HTTPS 校验。所有来源均失败才重试启动。
             OK=0
             for ATTEMPT in 1 2 3; do
               echo "[proxy] attempt $ATTEMPT/3 $(date -u +%H:%M:%S)"
               : > /tmp/proxy.env
-              if python scripts/setup_proxy_runtime.py --github-env /tmp/proxy.env --require-proxy --test-url https://m.10099.com.cn/costNotice/; then
+              if python -u scripts/setup_proxy_runtime.py --github-env /tmp/proxy.env --require-proxy --sim-sources; then
                 OK=1; break
               fi
               echo "[proxy] attempt $ATTEMPT failed, retry in 15s"
-              sleep 15
+              if [ "$ATTEMPT" != 3 ]; then sleep 15; fi
             done
             if [ "$OK" != "1" ]; then
               echo "FAIL_STAGE=启动Mihomo代理 reason=3-attempts-exhausted"; exit 1
@@ -250,20 +254,26 @@ main:
             python scripts/prepare_pages_payload.py --baseline /tmp/cnb-baseline/baseline.json --plan data/gaps.json
         - name: 爬取-四源并行
           script: |
+            if [ "${REPLAY_VERIFIED:-false}" = true ]; then exit 0; fi
             . /tmp/proxy.sh
+            if [ "${PROXY_ENABLED:-false}" != true ]; then echo "未启用必需代理"; exit 1; fi
             if [ "${DEBUG_MODE:-false}" = "true" ]; then
               MODE="debug小批量"; BN_MR=20; MO_MR=20; TE_MR=20; UN_MR=20; UN_SL=240
             else
               MODE="日间全量";   BN_MR=50; MO_MR=60; TE_MR=80; UN_MR=100; UN_SL=480
             fi
             echo "爬取模式：$MODE DEBUG_MODE=${DEBUG_MODE:-unset}"
-            python scripts/crawl_broadnet.py --output data/broadnet.json --min-records "$BN_MR" \
+            [ "${SIM_READY_BROADNET:-false}" = true ] && \
+              python scripts/crawl_broadnet.py --output data/broadnet.json --min-records "$BN_MR" \
               || echo "WARN broadnet failed" &
-            python scripts/crawl_mobile.py --output data/mobile.json --min-records "$MO_MR" \
+            [ "${SIM_READY_MOBILE:-false}" = true ] && \
+              python scripts/crawl_mobile.py --output data/mobile.json --min-records "$MO_MR" \
               || echo "WARN mobile failed" &
-            python scripts/crawl_telecom.py --output data/telecom.json --min-records "$TE_MR" \
+            [ "${SIM_READY_TELECOM:-false}" = true ] && \
+              python scripts/crawl_telecom.py --output data/telecom.json --min-records "$TE_MR" \
               || echo "WARN telecom failed" &
-            python scripts/crawl_unicom.py --output data/unicom.json --min-records "$UN_MR" --soft-limit "$UN_SL" \
+            [ "${SIM_READY_UNICOM:-false}" = true ] && \
+              python scripts/crawl_unicom.py --output data/unicom.json --min-records "$UN_MR" --soft-limit "$UN_SL" \
               || echo "WARN unicom failed" &
             wait
             ls -la data/*.json 2>/dev/null || echo "no json artifacts"
@@ -273,8 +283,13 @@ main:
         - name: 合并-校验-保留基线
           script: |
             set -e
-            python scripts/prepare_pages_payload.py --data-dir data --baseline /tmp/cnb-baseline/baseline.json --site site
-            python scripts/verify_publish_superset.py --baseline /tmp/cnb-baseline/baseline.json --candidate site/data/filtered.json --manifest site/data/manifest.json --data-dir data
+            if [ "${REPLAY_VERIFIED:-false}" = true ]; then
+              python scripts/prepare_pages_payload.py --input /tmp/cnb-baseline/baseline.json --site site
+              python scripts/verify_publish_superset.py --baseline /tmp/cnb-baseline/baseline.json --candidate site/data/filtered.json --manifest site/data/manifest.json
+            else
+              python scripts/prepare_pages_payload.py --data-dir data --baseline /tmp/cnb-baseline/baseline.json --site site
+              python scripts/verify_publish_superset.py --baseline /tmp/cnb-baseline/baseline.json --candidate site/data/filtered.json --manifest site/data/manifest.json --data-dir data
+            fi
             python scripts/verify_pages_ui.py --site site --output /tmp/sim-pages-preview.json
             echo "OK_STAGE=合并-校验"
         - name: 推送数据到GitHub Release
@@ -394,7 +409,7 @@ main:
             # 本仓 setup_proxy_runtime.py 成功/降级都只写 $GITHUB_ENV（append_github_env:88-90 空路径直接跳过），CNB 无该变量
             # → 必须 --github-env 显式导出 + sed 转 export + source，并硬校验 PROXY_ENABLED，禁止降级直连裸爬
             : > /tmp/proxy.env
-            python scripts/setup_proxy_runtime.py --github-env /tmp/proxy.env --require-proxy --test-url https://m.10099.com.cn/costNotice/
+            python -u scripts/setup_proxy_runtime.py --github-env /tmp/proxy.env --require-proxy --sim-sources
             sed 's/^\([A-Za-z_][A-Za-z0-9_]*\)=/export \1=/' /tmp/proxy.env > /tmp/proxy.sh
             . /tmp/proxy.sh
             if [ "${PROXY_ENABLED:-false}" != "true" ]; then
@@ -432,6 +447,7 @@ main:
         - name: 爬取-四源并行
           script: |
             . /tmp/proxy.sh
+            if [ "${PROXY_ENABLED:-false}" != true ]; then echo "未启用必需代理"; exit 1; fi
             # 时段分档（用户裁定 2026-10-01）：夜间（23:00-08:00，容器时区 Asia/Shanghai）
             # 自动小批量——每源 min-records 20、联通软超时缩到 300s，让全链（合并→发布）
             # 夜里也能完整推进不被长爬拖死；日间恢复全量。增量合并下两种量级的数据都入库。
@@ -453,13 +469,17 @@ main:
             # 只影响自身；wait 后无论结果都继续，合并腿对 0 行有硬失败防线、部分行警告发布。
             # 四源并发输出轮流到达，天然规避 CNB「连续 10 分钟无输出强杀」（串行时代联通独享
             # 静默期被杀，sn=cnb-dks 前 shifting 实证）。
-            python scripts/crawl_broadnet.py --output data/broadnet.json --min-records "$BN_MR" \
+            [ "${SIM_READY_BROADNET:-false}" = true ] && \
+              python scripts/crawl_broadnet.py --output data/broadnet.json --min-records "$BN_MR" \
               || echo "⚠️ 广电 单源失败" &
-            python scripts/crawl_mobile.py --output data/mobile.json --min-records "$MO_MR" \
+            [ "${SIM_READY_MOBILE:-false}" = true ] && \
+              python scripts/crawl_mobile.py --output data/mobile.json --min-records "$MO_MR" \
               || echo "⚠️ 移动 单源失败" &
-            python scripts/crawl_telecom.py --output data/telecom.json --min-records "$TE_MR" \
+            [ "${SIM_READY_TELECOM:-false}" = true ] && \
+              python scripts/crawl_telecom.py --output data/telecom.json --min-records "$TE_MR" \
               || echo "⚠️ 电信 单源失败" &
-            python scripts/crawl_unicom.py --output data/unicom.json --min-records "$UN_MR" --soft-limit "$UN_SL" \
+            [ "${SIM_READY_UNICOM:-false}" = true ] && \
+              python scripts/crawl_unicom.py --output data/unicom.json --min-records "$UN_MR" --soft-limit "$UN_SL" \
               || echo "⚠️ 联通 单源失败" &
             wait
             echo "四源并行结束（$MODE），data/ 产物："

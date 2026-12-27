@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import gzip
 import json
 import os
@@ -27,6 +28,12 @@ except ModuleNotFoundError:
 
 
 MIHOMO_API = "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest"
+SIM_TARGETS = {
+    "unicom": "https://imgxx.client.10010.com/zifeizhuanquwt/",
+    "broadnet": "https://m.10099.com.cn/costNotice/",
+    "mobile": "https://h.app.coc.10086.cn/cmcc-app/pc-pages/tariffZonePers.html",
+    "telecom": "https://www.189.cn/tariffZone/",
+}
 # 固定版本直链（不经 GitHub API，避免未认证限流 403）；API 仅作 fallback
 MIHOMO_FIXED = {
     "linux-amd64": "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.29/mihomo-linux-amd64-v1.19.29.gz",
@@ -341,14 +348,14 @@ def wait_for_pool(health_url: str, timeout: int = 40) -> None:
                 response = session.get("http://127.0.0.1:9090/proxies", timeout=2)
                 response.raise_for_status()
                 total, checked, healthy = pool_progress(response.json(), health_url)
-                if total and checked == total:
+                if total and (checked == total or healthy >= 4):
                     print(f"proxy pool ready: checked={checked}/{total} healthy={healthy}", flush=True)
                     return
             except (requests.RequestException, TypeError, AttributeError, ValueError):
                 # Older controllers may not provide per-node history.
                 break
             time.sleep(1)
-    print("proxy pool checks incomplete; verifying the actual target", flush=True)
+    print("proxy pool checks incomplete; verifying the actual targets", flush=True)
 
 
 def test_local_proxy(
@@ -384,6 +391,14 @@ def test_local_proxy(
     return bool(urls)
 
 
+def check_operators() -> dict[str, str]:
+    """A failing operator must not prevent other operators from being refreshed."""
+    with ThreadPoolExecutor(max_workers=len(SIM_TARGETS)) as workers:
+        checks = {key: workers.submit(test_local_proxy, [url]) for key, url in SIM_TARGETS.items()}
+        return {f"SIM_READY_{key.upper()}": "true" if result.result() else "false"
+                for key, result in checks.items()}
+
+
 def unavailable(github_env: str, reason: str, required: bool) -> int:
     append_github_env(github_env, PROXY_ENV_DISABLED)
     if required:
@@ -405,7 +420,9 @@ def main() -> int:
     parser.add_argument("--proxy-config", default="/tmp/proxies.json")
     parser.add_argument("--clash-config", default="/tmp/mihomo/config.yaml")
     parser.add_argument("--bin-dir", default="/tmp/mihomo-bin")
-    parser.add_argument("--test-url", action="append", default=[])
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--test-url", action="append", default=[])
+    mode.add_argument("--sim-sources", action="store_true")
     parser.add_argument("--require-proxy", action="store_true")
     parser.add_argument("--clear", action="store_true")
     args = parser.parse_args()
@@ -429,9 +446,7 @@ def main() -> int:
     clash_config = Path(args.clash_config)
     health_check_url = os.environ.get(
         "HEALTH_CHECK_URL",
-        args.test_url[0]
-        if args.test_url
-        else "https://www.baidu.com/",
+        SIM_TARGETS["unicom"] if args.sim_sources else (args.test_url or ["https://www.baidu.com/"])[0],
     )
     write_runtime_files(
         proxy_config, clash_config, subscriptions, excluded, proxies, health_check_url
@@ -456,7 +471,9 @@ def main() -> int:
             args.github_env, "mihomo controller did not become ready", args.require_proxy
         )
     wait_for_pool(health_check_url)
-    if not test_local_proxy(args.test_url):
+    readiness = check_operators() if args.sim_sources else {}
+    connected = "true" in readiness.values() if args.sim_sources else test_local_proxy(args.test_url)
+    if not connected:
         stop_and_report(process, log_path)
         return unavailable(
             args.github_env, "source-specific proxy health check failed", args.require_proxy
@@ -465,6 +482,7 @@ def main() -> int:
         args.github_env,
         {
             "PROXY_ENABLED": "true",
+            **readiness,
             "PROXY_CONFIG_FILE": str(proxy_config),
             "HTTP_PROXY": "http://127.0.0.1:7890",
             "HTTPS_PROXY": "http://127.0.0.1:7890",
