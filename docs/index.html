@@ -1,105 +1,138 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>手机套餐资费大全 - 运营商资费爬虫</title>
-<link rel="stylesheet" href="style.css">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0b5955">
+  <title>手机套餐资费查询 · 北京及全国</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
 </head>
 <body>
 <header>
-  <h1>手机套餐资费大全</h1>
-  <p class="subtitle">四大运营商（联通/移动/电信/广电）北京及全国资费，默认展示 <b>通用流量 ≥ 20G 且月租 ≤ 69 元</b> 的套餐及高性价比流量包；「宽带套餐」视图独立筛选/排序，支持按 <b>带宽大小</b> 与 <b>接入方式</b>（光纤/FTTR/同轴/无线等）筛选</p>
+  <div class="wrap masthead">
+    <div class="identity">
+      <svg width="40" height="40" viewBox="0 0 40 40" fill="none" aria-hidden="true">
+        <rect width="40" height="40" rx="11" fill="#0b675e"/>
+        <path d="M10 29v-4m7 4v-9m7 9V15m7 14V9" stroke="#fff" stroke-width="3.5" stroke-linecap="round"/>
+        <circle cx="10" cy="12" r="3" fill="#a2edbb"/>
+      </svg>
+      <div><h1>手机套餐资费查询</h1><p id="updated">北京及全国 · 四大运营商</p></div>
+    </div>
+    <div class="history-buttons">
+      <button id="save" disabled>保存筛选</button>
+      <button id="history" disabled>筛选历史</button>
+    </div>
+  </div>
 </header>
-
-<div class="toolbar">
-  <div class="filters" id="filters-traffic">
-    <label>运营商
-      <select id="f-source"><option value="">全部</option></select>
-    </label>
-    <label>地区
-      <select id="f-region"><option value="">全部</option></select>
-    </label>
-    <label>类型
-      <select id="f-type"><option value="">全部</option></select>
-    </label>
-    <label>月租上限
-      <input type="number" id="f-fee" placeholder="≤ 元" min="0">
-    </label>
-    <label>通用流量下限
-      <input type="number" id="f-traffic" placeholder="≥ GB" min="0">
-    </label>
+<main class="wrap">
+  <noscript>请启用 JavaScript 以加载资费和筛选条件。</noscript>
+  <p id="loading" role="status">正在读取资费…</p>
+  <div id="load-error" class="notice" role="alert" hidden>
+    <strong>暂时无法读取资费</strong> <span id="error-reason"></span>
+    <button id="retry">重新加载</button>
   </div>
-  <div class="filters" id="filters-broadband" hidden>
-    <label>运营商
-      <select id="bf-source"><option value="">全部</option></select>
-    </label>
-    <label>地区
-      <select id="bf-region"><option value="">全部</option></select>
-    </label>
-    <label>月租上限
-      <input type="number" id="bf-fee" placeholder="≤ 元" min="0">
-    </label>
-    <label>带宽下限
-      <input type="number" id="bf-bandwidth" placeholder="≥ Mbps" min="0">
-    </label>
-    <label>接入方式
-      <select id="bf-access"><option value="">全部</option></select>
-    </label>
+  <div id="catalogue" hidden>
+    <div class="view-row">
+      <nav class="view-toggle" aria-label="资费视图">
+        <button id="btn-default" data-view="default">默认推荐</button>
+        <button id="btn-broadband" data-view="broadband">宽带套餐</button>
+        <button id="btn-all" data-view="all">全部资费</button>
+      </nav>
+      <div class="search">
+        <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="m13 13 5 5"/></svg>
+        <input id="search" type="search" aria-label="搜索资费" maxlength="100" placeholder="搜索套餐名、备案号或条款">
+      </div>
+    </div>
+    <p id="stale" class="notice" hidden></p>
+    <section id="filters" class="panel" aria-label="筛选">
+      <div class="core">
+        <div class="row">
+          <h2>核心条件</h2>
+          <div id="facets"></div>
+          <button id="clear-all" class="link right">全部清空</button>
+        </div>
+        <div class="row core-options">
+          <label>销售状态 <select id="sale">
+            <option value="">全部状态</option>
+            <option>在售</option><option>未上线</option><option>已下线</option><option>日期待核</option>
+          </select></label>
+          <label>办理门槛 <select id="gate">
+            <option value="">不限</option><option value="open">无已知门槛</option><option value="restricted">有门槛</option><option value="contract">合约或预存</option>
+          </select></label>
+          <label>数据状态 <select id="evidence">
+            <option value="">不限</option><option value="fresh">本轮核验</option><option value="pending">待核</option><option value="stale">历史保留</option>
+          </select></label>
+        </div>
+      </div>
+      <button id="toggle-common" aria-controls="common" aria-expanded="false">常用与更多条件</button>
+      <div class="common" id="common">
+        <div class="row">
+          <h2>常用条件</h2>
+          <button id="clear-common" class="link right">清空常用与更多</button>
+          <button id="restore-defaults" class="link">恢复推荐</button>
+        </div>
+        <div id="filters-traffic"></div>
+        <div id="filters-broadband"></div>
+        <details id="advanced">
+          <summary>更多条件 <span id="extra-count"></span></summary>
+          <div class="extra-controls">
+            <div id="more-fields"></div>
+            <div class="row">
+              <label>办理渠道 <input id="channel" type="search" placeholder="输入渠道关键字" maxlength="80"></label>
+              <label>适用范围 <input id="scope-text" type="search" placeholder="输入人群或要求" maxlength="80"></label>
+              <label>套外说明 <input id="overage-text" type="search" placeholder="输入套外条款" maxlength="80"></label>
+              <label>数值缺失 <select id="missing">
+                <option value="">设置范围后排除未知</option><option value="include">范围内及未知</option><option value="only">仅看所选字段未知</option>
+              </select></label>
+            </div>
+          </div>
+        </details>
+      </div>
+      <p id="view-note"></p>
+    </section>
+    <div class="results-bar">
+      <h2 id="count" aria-live="polite"></h2>
+      <span id="range"></span>
+      <button id="sort-toggle" class="right" aria-controls="sort-panel" aria-expanded="false">多条件排序</button>
+    </div>
+    <section class="panel" id="sort-panel" aria-label="排序优先级" hidden>
+      <div id="sort-keys"></div>
+      <div class="row">
+        <button id="btn-add-sort">＋ 添加排序</button>
+        <button id="btn-clear-sort" class="link">清除排序</button>
+        <small>最多 5 项，按顺序比较。未知值始终排在最后。</small>
+      </div>
+    </section>
+    <div class="panel table-wrap">
+      <table id="table" aria-label="资费筛选结果">
+        <thead><tr id="th-traffic"></tr><tr id="th-broadband" hidden></tr></thead>
+        <tbody id="tbody"></tbody>
+      </table>
+      <div id="no-results" hidden>
+        <h2>没有匹配的资费</h2>
+        <p>可放宽月租或流量限制，也可以切到全部资费查看有办理条件的套餐。</p>
+        <button id="relax">保留核心条件，清空其他筛选</button>
+      </div>
+    </div>
+    <nav id="pages" aria-label="结果翻页">
+      <button id="previous">上一页</button>
+      <select id="page" aria-label="选择页码"></select>
+      <button id="next">下一页</button>
+    </nav>
+    <footer id="footer"></footer>
   </div>
-  <div class="view-toggle">
-    <button id="btn-default" class="active">默认推荐</button>
-    <button id="btn-broadband">宽带套餐</button>
-    <button id="btn-all">全部资费</button>
-    <span class="count" id="count"></span>
-  </div>
-</div>
-
-<div class="sort-panel">
-  <div class="sort-panel-head">
-    <b>排序（Excel 式多关键字）</b>
-    <span class="sort-hint">点击表头设置主排序；下方可追加第二/第三/第四关键字</span>
-    <button id="btn-add-sort">＋ 添加排序关键字</button>
-    <button id="btn-clear-sort" class="ghost">清除排序</button>
-  </div>
-  <div id="sort-keys" class="sort-keys"></div>
-</div>
-
-<table id="table">
-  <thead>
-    <tr id="th-traffic">
-      <th data-sort="source">运营商<span class="sort-badge"></span></th>
-      <th data-sort="plan_name">套餐名称<span class="sort-badge"></span></th>
-      <th data-sort="region">地区<span class="sort-badge"></span></th>
-      <th data-sort="plan_type">类型<span class="sort-badge"></span></th>
-      <th class="num" data-sort="monthly_fee">月租(元)<span class="sort-badge"></span></th>
-      <th class="num" data-sort="general_traffic_gb">通用流量<span class="sort-badge"></span></th>
-      <th class="num" data-sort="orient_traffic_gb">定向流量<span class="sort-badge"></span></th>
-      <th class="num" data-sort="voice_minutes">语音(分)<span class="sort-badge"></span></th>
-      <th>备注</th>
-    </tr>
-    <tr id="th-broadband" hidden>
-      <th data-sort="source">运营商<span class="sort-badge"></span></th>
-      <th data-sort="plan_name">套餐名称<span class="sort-badge"></span></th>
-      <th data-sort="region">地区<span class="sort-badge"></span></th>
-      <th class="num" data-sort="monthly_fee">月租(元)<span class="sort-badge"></span></th>
-      <th data-sort="billing_period">计费周期<span class="sort-badge"></span></th>
-      <th class="num" data-sort="general_traffic_gb">通用流量<span class="sort-badge"></span></th>
-      <th class="num" data-sort="broadband_mbps">带宽<span class="sort-badge"></span></th>
-      <th data-sort="access_method">接入方式<span class="sort-badge"></span></th>
-      <th>备注</th>
-    </tr>
-  </thead>
-  <tbody id="tbody"></tbody>
-</table>
-
-<div class="legend">
-  <span class="tag contract">合约/预存</span> 含购机合约或预存套餐（默认不推荐，可在"全部资费"查看）
-  <span class="tag restricted">门槛</span> 需特定主套餐档位/专属用户才能订购（默认不推荐）
-</div>
-
-<footer id="footer"></footer>
-
-<script src="app.js"></script>
+  <div id="toast" role="status"></div>
+</main>
+<dialog id="detail" aria-labelledby="detail-title">
+  <form method="dialog" class="dialog-head"><h2 id="detail-title"></h2><button>关闭</button></form>
+  <div id="detail-body"></div>
+</dialog>
+<dialog id="history-panel" aria-labelledby="history-title">
+  <form method="dialog" class="dialog-head"><h2 id="history-title">筛选历史</h2><button>关闭</button></form>
+  <p>筛选仅保存在本机的当前浏览器内。重新打开会恢复上次筛选。</p>
+  <div id="entries"></div>
+  <button id="forget">清除本地记录</button>
+</dialog>
 </body>
 </html>

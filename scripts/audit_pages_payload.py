@@ -1,80 +1,59 @@
-#!/usr/bin/env python3
-"""Audit Pages data for eligibility, duplicate identities, and source regressions."""
-
+"""Validate actual SIM arrays, not a wrapper from another market."""
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import json
-import sys
 from pathlib import Path
-from typing import Any
 
-try:
-    from scripts.merge_data import atomic_sources, meets_publish_requirements, normalize_source_name
-except ModuleNotFoundError:
-    from merge_data import atomic_sources, meets_publish_requirements, normalize_source_name
-
-
-def payload_sources(payload: dict[str, Any]) -> set[str]:
-    sources = {
-        normalize_source_name(value)
-        for value in payload.get("sources", [])
-        if str(value).strip()
-    }
-    for item in payload.get("items", []):
-        sources.update(atomic_sources(item))
-    return sources - {"UNKNOWN"}
+if __package__:
+    from .catalog import observation, published, SOURCES
+else:
+    from catalog import observation, published, SOURCES
 
 
-def audit_payload(
-    current: dict[str, Any], baseline: dict[str, Any] | None = None
-) -> list[str]:
-    errors: list[str] = []
-    items = current.get("items")
-    if not isinstance(items, list):
-        return ["items must be an array"]
-    if current.get("count") != len(items):
-        errors.append(f"count mismatch: metadata={current.get('count')} actual={len(items)}")
-    keys = [item.get("identity_key") for item in items]
-    if any(not key for key in keys):
-        errors.append("every item must have identity_key")
-    if len(keys) != len(set(keys)):
-        errors.append("duplicate identity_key values")
-    for item in items:
-        allowed, reasons = meets_publish_requirements(item)
-        if not allowed:
-            errors.append(f"ineligible item {item.get('identity_key')}: {','.join(reasons)}")
-        sources = atomic_sources(item)
-        if not sources:
-            errors.append(f"item {item.get('identity_key')} has no atomic source")
-        if item.get("source_count") != len(sources):
-            errors.append(f"item {item.get('identity_key')} source_count mismatch")
-    if baseline:
-        missing_sources = payload_sources(baseline) - payload_sources(current)
-        if missing_sources:
-            errors.append(f"source regression: missing {','.join(sorted(missing_sources))}")
-    return errors
+def audit_payload(rows, shown=None, manifest=None):
+    errors = []
+    if not isinstance(rows, list) or not rows or any(not isinstance(r, dict) for r in rows):
+        return ["expected non-empty tariff array"]
+    keys = [r.get("variant_id") for r in rows]
+    if not all(keys) or len(keys) != len(set(keys)):
+        errors.append("missing or duplicate variant ID")
+    for r in rows:
+        if r.get("source") not in SOURCES.values() or not r.get("plan_name") or not published(r):
+            errors.append("ineligible tariff")
+        elif r.get("variant_id") != observation(r):
+            errors.append("variant does not match its evidence")
+        if r.get("default_show") and (
+            not r.get("recommendation_eligible") or r.get("sale_status") != "在售"
+            or r.get("conflicts") or r.get("quality_flags") or r.get("stale")
+            or r.get("restricted") or r.get("excluded_phone_contract")
+            or not (r.get("monthly_fee") or 0) > 0 or not (r.get("monthly_general_gb") or 0) > 0
+        ):
+            errors.append("unsafe recommendation")
+    expected = [r for r in rows if r.get("default_show")]
+    if shown is not None and expected != shown:
+        errors.append("latest must be the exact ordered recommended subset")
+    if manifest is not None:
+        counts = Counter(r["source"] for r in rows)
+        if (manifest.get("rowCount") != len(rows) or manifest.get("shownCount") != len(expected)
+                or manifest.get("sources") != sorted(counts) or manifest.get("sourceCounts") != counts):
+            errors.append("inconsistent aggregate counts")
+    return sorted(set(errors))
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--payload", required=True)
-    parser.add_argument("--baseline")
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--payload", type=Path, required=True)
+    parser.add_argument("--latest", type=Path)
+    parser.add_argument("--manifest", type=Path)
     args = parser.parse_args()
-    current = json.loads(Path(args.payload).read_text(encoding="utf-8"))
-    baseline = None
-    if args.baseline:
-        path = Path(args.baseline)
-        if path.exists() and path.stat().st_size:
-            baseline = json.loads(path.read_text(encoding="utf-8"))
-    errors = audit_payload(current, baseline)
+    errors = audit_payload(*(json.loads(p.read_bytes()) if p else None
+                             for p in (args.payload, args.latest, args.manifest)))
     if errors:
-        for error in errors:
-            print(f"ERROR: {error}", file=sys.stderr)
-        return 2
-    print(f"audit passed: {len(current['items'])} items, sources={sorted(payload_sources(current))}")
-    return 0
+        raise SystemExit(", ".join(errors))
+    print("SIM catalog audit passed")
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()

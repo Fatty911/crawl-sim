@@ -1,236 +1,165 @@
-#!/usr/bin/env python3
-"""Verify the deployed sim.jiucai.eu.org page and data meet expectations.
-
-Runs after Deploy Pages: opens the live site in headless Chromium, exercises
-the three views (默认推荐 / 宽带套餐 / 全部资费), and validates the data
-payloads. Exits non-zero with a JSON report when anything is off, so the
-workflow can trigger AI self-repair.
-
-Checks:
-  1. manifest.json + filtered.json load; >= 3 sources present.
-  2. default-shown rows satisfy: monthly fee <= 69 and traffic >= 20G (套餐),
-     or the data-pack rule; no >512G unexplained traffic; no phone-contract rows.
-  3. broadband view has rows (is_broadband > 0).
-  4. UI: page renders, three tabs exist, each view fills tbody.
-"""
-
+"""Check public SIM data and exercise all three paginated views in Chromium."""
 from __future__ import annotations
 
 import argparse
+import contextlib
+from datetime import datetime
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
-import re
-import sys
-import time
 from pathlib import Path
-from typing import Any
+from threading import Thread
+import urllib.request
 
-BASE = "http://sim.jiucai.eu.org"
-UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+if __package__:
+    from .audit_pages_payload import audit_payload
+    from .catalog import BEIJING, sale_status, valid_origin
+    from .prepare_cnb_pages import checked_assets
+    from .merge_data import classify
+    from .tariff import flow_values
+else:
+    from audit_pages_payload import audit_payload
+    from catalog import BEIJING, sale_status, valid_origin
+    from prepare_cnb_pages import checked_assets
+    from merge_data import classify
+    from tariff import flow_values
 
-
-def fetch_json(url: str, timeout: int = 30) -> dict | list:
-    import urllib.request
-
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
-
-
-def has_explicit_traffic_text(text: str) -> bool:
-    """显式流量单位证据：TB/T 任意数值，或大 GB/G 数值。"""
-    return bool(re.search(
-        r"(?:\d+(?:\.\d+)?\s*(?:TB|T)(?![0-9A-Za-z])|"
-        r"(?:[5-9]\d{2,}|\d{4,})\s*(?:GB|G)(?![0-9A-Za-z]))",
-        text,
-        re.IGNORECASE,
-    ))
+BASE = "https://sim.jiucai.eu.org"
 
 
-def check_data(report: dict[str, Any]) -> list[str]:
-    errors: list[str] = []
-    try:
-        manifest = fetch_json(f"{BASE}/data/manifest.json")
-        report["manifest"] = manifest
-    except Exception as exc:
-        errors.append(f"manifest.json 无法加载: {exc}")
-        manifest = None
-    try:
-        rows = fetch_json(f"{BASE}/data/filtered.json")
-    except Exception as exc:
-        errors.append(f"filtered.json 无法加载: {exc}")
-        return errors
-    report["row_count"] = len(rows)
-    report["sources"] = sorted({r.get("source", "") for r in rows})
-
-    if len(rows) < 50:
-        errors.append(f"filtered.json 仅 {len(rows)} 行 (< 50)")
-    if len(report["sources"]) < 3:
-        errors.append(f"数据源不足: {report['sources']} (< 3)")
-
-    # 月租>200 高端套餐不得出现在发布数据（非富即贵过滤）
-    high_fee = [r.get("plan_name", "") for r in rows if (r.get("monthly_fee") or 0) > 200]
-    report["high_fee_rows"] = len(high_fee)
-    if high_fee:
-        errors.append(f"发布数据含月租>200 元套餐 {len(high_fee)} 条: {high_fee[:2]}")
-
-    shown = [r for r in rows if r.get("default_show")]
-    report["default_show_count"] = len(shown)
-    if len(shown) < 5:
-        errors.append(f"默认推荐仅 {len(shown)} 条 (< 5)")
-
-    # default-show rows must satisfy the publication rules
-    rule_broken = 0
-    for r in shown:
-        if r.get("excluded_phone_contract") or r.get("restricted"):
-            rule_broken += 1
-            continue
-        fee = r.get("monthly_fee")
-        traffic = r.get("general_traffic_gb")
-        if r.get("plan_type") == "流量包":
-            if not (fee is not None and 0 < fee <= 30 and traffic is not None and traffic >= 10):
-                rule_broken += 1
-        else:
-            if not (fee is not None and 0 < fee <= 69 and traffic is not None and traffic >= 20):
-                rule_broken += 1
-    if rule_broken:
-        errors.append(f"默认推荐有 {rule_broken} 条不满足发布规则")
-
-    # implausible traffic (>512G) without explicit text support
-    # TB/T 也是合法显式单位：1T→1024GB（FWA 真实详情卡），不能按“>512 未解释”拦截。
-    suspect = [
-        r.get("plan_name", "")
-        for r in rows
-        if (r.get("general_traffic_gb") or 0) > 512
-        and not has_explicit_traffic_text(
-            f"{r.get('plan_name','')} {r.get('service_content','')[:200]}"
-        )
-    ]
-    if suspect:
-        errors.append(f"{len(suspect)} 条流量异常(>512G 无文本佐证): {suspect[:3]}")
-
-    bb = [r for r in rows if r.get("is_broadband")]
-    report["broadband_count"] = len(bb)
-    if not bb:
-        errors.append("无宽带套餐数据")
-    # 校园专属宽带（限制高校区域）不得进入公开 Pages
-    campus = [r for r in rows if r.get("excluded_campus")]
-    report["campus_excluded_count"] = len(campus)
-    if campus:
-        names = "、".join(str(r.get("plan_name", ""))[:18] for r in campus[:3])
-        errors.append(f"发布数据含 {len(campus)} 条校园专属宽带（不应进入 Pages）: {names}")
-    # 宽带字段：过渡期旧 release 数据可能尚未带 broadband_mbps（字段缺失仅报告不报错）；
-    # 字段存在但全部为空视为带宽提取失效。
-    has_bw_field = any("broadband_mbps" in r for r in bb)
-    report["broadband_mbps_field"] = has_bw_field
-    if has_bw_field:
-        with_bw = [r for r in bb if r.get("broadband_mbps")]
-        report["broadband_with_bw_count"] = len(with_bw)
-        report["broadband_access_count"] = len([r for r in bb if r.get("access_method")])
-        if not with_bw:
-            errors.append("宽带行均无 broadband_mbps（带宽提取失效）")
-    else:
-        report["broadband_with_bw_count"] = None
-    return errors
+def has_explicit_traffic_text(text):
+    return any(amount >= 500 for amount in flow_values(text))
 
 
-def check_ui(report: dict[str, Any]) -> list[str]:
-    errors: list[str] = []
-    try:
-        from playwright.sync_api import sync_playwright
-    except ImportError:
-        errors.append("playwright 未安装")
-        return errors
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True, args=["--no-sandbox"])
-        ctx = browser.new_context(user_agent=UA, viewport={"width": 1440, "height": 900}, locale="zh-CN")
-        page = ctx.new_page()
+@contextlib.contextmanager
+def preview(site):
+    checked_assets(site, json.loads((site / "data/manifest.json").read_bytes()))
+    handler = partial(SimpleHTTPRequestHandler, directory=str(site))
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
         try:
-            page.goto(BASE + "/", wait_until="domcontentloaded", timeout=45000)
-            page.wait_for_timeout(12000)
-            title = page.title()
-            report["page_title"] = title
-            if "资费" not in title and "套餐" not in title:
-                errors.append(f"页面标题异常: {title[:60]}")
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            thread.join()
 
-            tabs = page.evaluate(
-                """() => [...document.querySelectorAll('.view-toggle button')].map(b => b.innerText.trim())"""
-            )
-            report["tabs"] = tabs
-            for expect in ("默认推荐", "宽带套餐", "全部资费"):
-                if expect not in tabs:
-                    errors.append(f"缺少视图 tab: {expect}")
 
-            # wait for data rows
-            for _ in range(15):
-                cnt = page.evaluate("() => document.querySelectorAll('#tbody tr').length")
-                if cnt > 0:
-                    break
-                page.wait_for_timeout(2000)
-            report["default_view_rows"] = cnt
-            if cnt < 5:
-                errors.append(f"默认推荐视图仅渲染 {cnt} 行 (< 5)")
+def fetch_json(url):
+    req = urllib.request.Request(url, headers={"Cache-Control": "no-cache", "User-Agent": "SIM-Pages-Verification"})
+    with urllib.request.urlopen(req, timeout=30) as response:
+        return json.load(response)
 
-            # broadband view
-            page.evaluate(
-                """() => { const b = [...document.querySelectorAll('.view-toggle button')]
-                           .find(x => x.innerText.trim() === '宽带套餐'); if (b) b.click(); }"""
-            )
-            page.wait_for_timeout(4000)
-            bb_cnt = page.evaluate("() => document.querySelectorAll('#tbody tr').length")
-            report["broadband_view_rows"] = bb_cnt
-            if bb_cnt < 1:
-                errors.append("宽带套餐视图无数据行")
-            # 宽带视图表头必须含带宽/接入方式列
-            bb_head = page.evaluate(
-                """() => {
-                  const tr = document.getElementById('th-broadband');
-                  return tr ? [...tr.querySelectorAll('th')].map(x => x.innerText.trim()) : [];
-                }"""
-            )
-            report["broadband_head"] = bb_head
-            head_text = " ".join(bb_head)
-            for expect in ("带宽", "接入方式"):
-                if expect not in head_text:
-                    errors.append(f"宽带视图缺少表头: {expect}")
-            if bb_cnt > 0:
-                bb_cols = page.evaluate(
-                    "() => { const row = document.querySelector('#tbody tr'); return row ? row.querySelectorAll('td').length : 0; }"
-                )
-                report["broadband_cols"] = bb_cols
-                if bb_cols != 9:
-                    errors.append(f"宽带视图行 {bb_cols} 列 (期望 9)")
 
-            # all view
-            page.evaluate(
-                """() => { const b = [...document.querySelectorAll('.view-toggle button')]
-                           .find(x => x.innerText.trim() === '全部资费'); if (b) b.click(); }"""
-            )
-            page.wait_for_timeout(4000)
-            all_cnt = page.evaluate("() => document.querySelectorAll('#tbody tr').length")
-            report["all_view_rows"] = all_cnt
-            if all_cnt < 50:
-                errors.append(f"全部资费视图仅渲染 {all_cnt} 行 (< 50)")
+def check_data(report, base=BASE):
+    manifest, rows, shown = [fetch_json(f"{base}/data/{name}.json") for name in ("manifest", "filtered", "latest")]
+    errors = audit_payload(rows, shown, manifest)
+    counts = manifest["sourceCounts"]
+    report.update(row_count=len(rows), sources=sorted(counts), default_show_count=len(shown),
+                  broadband_count=sum(bool(r.get("is_broadband")) for r in rows))
+    if len(rows) < 50 or len(counts) < 3 or len(shown) < 5:
+        errors.append("catalogue or recommendation coverage below publication minimum")
+    if not any(r.get("is_broadband") and r.get("broadband_mbps") for r in rows):
+        errors.append("no verified broadband speed")
+    day = datetime.now(BEIJING).date()
+    expected = {"all": set(), "broadband": set(), "default": set(), "origins": {}}
+    for row in rows:
+        key = row["variant_id"]
+        expected["all"].add(key)
+        expected["origins"][key] = (row.get("raw_url") if valid_origin(row) else None, row.get("report_no"))
+        if row.get("is_broadband"):
+            expected["broadband"].add(key)
+        recalculated = classify(row)
+        if (row.get("general_traffic_gb") or 0) > 512 and not has_explicit_traffic_text(
+                " ".join(str(row.get(k) or "") for k in ("plan_name", "service_content", "raw_traffic_text"))):
+            errors.append(f"unsubstantiated traffic above 512 GB for {key}")
+        qualifies = bool(recalculated["default_show"] and not row.get("stale") and not row.get("conflicts"))
+        if qualifies and sale_status(row, day) == "在售":
+            expected["default"].add(key)
+        if row.get("default_show") != (qualifies and row["sale_status"] == "在售"):
+            errors.append(f"recommendation does not match evidence for {key}")
+    return errors, expected
+
+
+def check_ui(report, expected, base=BASE, executable=None):
+    from playwright.sync_api import sync_playwright
+
+    errors = []
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True, executable_path=executable)
+        try:
+            page = browser.new_page(viewport={"width": 1440, "height": 960}, locale="zh-CN")
+            page.on("pageerror", lambda e: errors.append(str(e)))
+            page.goto(base + "/", wait_until="domcontentloaded", timeout=45000)
+            page.locator("#catalogue").wait_for(state="visible")
+            if "资费" not in page.title():
+                errors.append("unexpected title")
+            for view, label in (("default", "默认推荐"), ("broadband", "宽带套餐"), ("all", "全部资费")):
+                button = page.locator("#btn-" + view)
+                if button.inner_text().strip() != label:
+                    errors.append(f"missing {label} view")
+                button.click()
+                if view != "default":
+                    page.locator("#clear-all").click()
+                total = int(page.locator("#count").get_attribute("data-total"))
+                seen = []
+                for _ in range(len(expected[view]) + 1):
+                    batch = page.locator("#tbody tr[data-variant]").evaluate_all("rows => rows.map(r=>r.dataset.variant)")
+                    if not batch or batch[0] in seen:
+                        break
+                    if view == "all":
+                        evidence = page.locator("#tbody .detail-open").evaluate_all("""buttons => buttons.map(btn => {
+                            btn.click();
+                            const dialog = document.getElementById('detail');
+                            const link = dialog.querySelector('a');
+                            const text = dialog.textContent;
+                            dialog.close();
+                            return [link?.getAttribute('href') || null, text];
+                        })""")
+                        if len(evidence) != len(batch):
+                            errors.append("a tariff has no accessible details")
+                        for key, (href, content) in zip(batch, evidence):
+                            url, number = expected["origins"][key]
+                            if href != url or (number and str(number) not in content):
+                                errors.append(f"wrong rendered evidence: {key}")
+                    seen.extend(batch)
+                    if len(seen) >= total or page.locator("#next").is_disabled():
+                        break
+                    page.locator("#next").click()
+                report[view + "_view_rows"] = total
+                if not total or total != len(seen) or len(set(seen)) != total or set(seen) != expected[view]:
+                    errors.append(f"{view} rendered {len(seen)} / expected {len(expected[view])} variants, total {total}")
+                if view == "broadband":
+                    header = page.locator("#th-broadband").inner_text()
+                    if "带宽" not in header or "接入方式" not in header:
+                        errors.append("broadband fields missing")
         finally:
             browser.close()
     return errors
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser()
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--site", type=Path)
+    mode.add_argument("--base", default=BASE)
+    parser.add_argument("--browser-bin")
     parser.add_argument("--output", type=Path, default=Path("pages-verify-report.json"))
     args = parser.parse_args()
-
-    report: dict[str, Any] = {"ok": False, "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
-    errors = check_data(report)
-    ui_errors = check_ui(report)
-    errors.extend(ui_errors)
-
-    report["errors"] = errors
-    report["ok"] = not errors
+    report = {"checked_at": datetime.now(BEIJING).isoformat()}
+    errors = []
+    try:
+        with (preview(args.site) if args.site else contextlib.nullcontext(args.base.rstrip("/"))) as base:
+            data_errors, expected = check_data(report, base)
+            errors.extend(data_errors)
+            errors.extend(check_ui(report, expected, base, args.browser_bin))
+    except Exception as exc:
+        errors.append(f"{type(exc).__name__}: {exc}")
+    report.update(errors=errors, ok=not errors)
     args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(json.dumps(report, ensure_ascii=False, indent=2))
-    return 0 if report["ok"] else 1
+    print(json.dumps(report, ensure_ascii=False))
+    return int(bool(errors))
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())

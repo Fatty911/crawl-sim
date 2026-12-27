@@ -6,6 +6,7 @@ on:
     branches: [main]
     paths:
       - 'docs/**'
+      - 'config/filter_conditions.json'
       - '.github/workflows/deploy-pages.yml'
   release:
     types: [published]
@@ -45,48 +46,14 @@ jobs:
           set -e
           mkdir -p release
           python scripts/download_verified_release.py --repo "$GITHUB_REPOSITORY" \
-            --pattern sim-latest.json --pattern sim-filtered.json --dir release
-          ls -la release/ || true
+            --no-legacy --pattern sim-filtered.json --dir release
 
-      - name: Build site
+      - name: Re-evaluate the verified snapshot with the current rules
         run: |
-          rm -rf site
-          mkdir -p site/data site/config
-          cp -R docs/. site/
-          cp config/filter_conditions.json site/config/filter_conditions.json
-          if [ -s release/sim-latest.json ]; then
-            cp release/sim-latest.json site/data/latest.json
-          fi
-          if [ -s release/sim-filtered.json ]; then
-            cp release/sim-filtered.json site/data/filtered.json
-          fi
-          if [ ! -s site/data/filtered.json ]; then
-            echo "::error::release 数据缺失 (sim-filtered.json 下载失败), 拒绝发布空壳站点"
-            exit 1
-          fi
-          python - <<'PY'
-          import json, os
-          latest_p = 'site/data/latest.json'
-          manifest = {
-              "date": "",
-              "updatedAt": "",
-              "rowCount": 0,
-              "shownCount": 0,
-              "sources": [],
-              "files": {"latestJson": "data/latest.json", "filteredJson": "data/filtered.json"},
-          }
-          if os.path.exists(latest_p):
-              rows = json.load(open(latest_p, encoding='utf-8'))
-              manifest["rowCount"] = len(rows)
-              manifest["shownCount"] = len(rows)
-              manifest["sources"] = sorted({r.get('source') for r in rows})
-          from datetime import datetime, timezone
-          manifest["updatedAt"] = datetime.now(timezone.utc).isoformat()
-          manifest["date"] = datetime.now(timezone.utc).strftime("%Y%m%d")
-          with open('site/data/manifest.json', 'w', encoding='utf-8') as f:
-              json.dump(manifest, f, ensure_ascii=False, indent=2)
-          PY
-          touch site/.nojekyll
+          python scripts/prepare_pages_payload.py --input release/sim-filtered.json --site site
+          python -m pip install playwright==1.61.0
+          python -m playwright install chromium-headless-shell
+          python scripts/verify_pages_ui.py --site site --output "$RUNNER_TEMP/sim-preview.json"
 
       - name: Configure Pages
         uses: actions/configure-pages@main
@@ -99,6 +66,11 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@main
+
+      - name: Check data, configuration and frontend bytes
+        env:
+          PAGE_URL: ${{ steps.deployment.outputs.page_url }}
+        run: python scripts/prepare_cnb_pages.py --site site --verify-url "$PAGE_URL"
 
   verify:
     needs: deploy

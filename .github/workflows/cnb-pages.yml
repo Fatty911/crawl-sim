@@ -57,7 +57,7 @@ jobs:
         id: deployment
         uses: actions/deploy-pages@main
 
-      - name: Verify deployed manifest
+      - name: Verify deployed manifest, data, config and frontend
         env:
           PAGE_URL: ${{ steps.deployment.outputs.page_url }}
         run: python scripts/prepare_cnb_pages.py --site cnb-site --verify-url "$PAGE_URL"

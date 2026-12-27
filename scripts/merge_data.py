@@ -2,7 +2,7 @@
 """Merge crawler outputs from the four operators and apply publication rules.
 
 Publication rules (config/filter_conditions.json):
-  - exclude phone-contract plans (充话费送手机 / 购机合约套餐)
+  - retain ordinary contracts for inspection, exclude them from recommendations
   - default display: general (non-directed) traffic >= 20 GB and monthly fee <= 69 CNY
   - also show cost-effective data add-on packs (流量包): >= 10 GB and <= 1 CNY/GB and fee <= 30
 """
@@ -16,6 +16,15 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+if __package__:
+    from .catalog import phone_contract
+    from .tariff import audiences, normalize_monthly_fee, region_restrictions, traffic_facts
+else:
+    from catalog import phone_contract
+    from tariff import audiences, normalize_monthly_fee, region_restrictions, traffic_facts
+
+FILTERS = json.loads((Path(__file__).resolve().parents[1] / "config/filter_conditions.json").read_text(encoding="utf-8"))
 
 SOURCE_FILES = {
     "unicom": "unicom.json",
@@ -53,45 +62,11 @@ def load_sources(data_dir: Path, source_files: dict[str, str]) -> list[dict[str,
 
 
 def dedupe(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    seen: set[tuple[str, str]] = set()
-    out: list[dict[str, Any]] = []
-    for row in rows:
-        key = (str(row.get("source") or ""), str(row.get("report_no") or row.get("plan_name") or ""))
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(row)
-    return out
-
-
-CONTRACT_STRONG_PATTERNS = [
-    r"预存.*(?:得|送|返).*(?:券|话费|元)",
-    r"(?:送|赠|送一|赠一).{0,6}手机",
-    r"0元购机",
-    r"购机(?:款|补贴|优惠|直降)",
-    r"手机(?:0元|直降|补贴|分期)",
-    r"终端(?:补贴|直降|优惠)",
-    r"合约机",
-    r"得电子券",
-    r"存费送机",
-    r"充.{0,4}送.{0,4}手机",
-]
-
-
-def has_strong_contract(row: dict[str, Any]) -> bool:
-    """True if this plan is a phone-contract plan (充话费送手机/购机合约)."""
-    if row.get("contract"):
-        return True
-    name = str(row.get("plan_name") or "")
-    content = str(row.get("service_content") or "") + str(row.get("contract_desc") or "")
-    text = f"{name} {content}"
-    for pattern in CONTRACT_STRONG_PATTERNS:
-        if re.search(pattern, text):
-            return True
-    # plan name marks like 合约（北京）
-    if "合约" in name and ("手机" in name or "预存" in name or "电子券" in name or "购机" in name):
-        return True
-    return False
+    if __package__:
+        from .catalog import BEIJING, identify
+    else:
+        from catalog import BEIJING, identify
+    return identify([classify(r) for r in rows], datetime.now(BEIJING).date())
 
 
 RESTRICTED_PATTERNS = [
@@ -136,178 +111,17 @@ def fix_region(row: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-# ── multi-period fee normalization ──────────────────────────────────────
-# Many broadband plans are advertised as a one-off total price for N months
-# (e.g. "5340元五年期", "3204元/24个月", "2376元趸交合约-24月").
-# The crawler stores the raw number in monthly_fee, which mixes totals with
-# true monthly fees.  normalize_monthly_fee() detects multi-period totals and
-# converts them to an equivalent monthly rate, preserving the original as
-# original_fee and recording the billing period for UI display.
-
-_CN_YEAR_MONTHS = {"一": 12, "两": 24, "二": 24, "三": 36, "四": 48, "五": 60}
-_CN_DIGIT_MONTHS = {"一": 1, "两": 2, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10, "十一": 11, "十二": 12}
-
-
-def _extract_period_months(name: str, valid_period: str) -> int | None:
-    """Extract the contract/billing period in months from the plan name or
-    valid_period text.
-
-    Handles patterns:
-      名称: "X元/36个月", "X元三年期", "X元两年期", "趸交…24月"
-      valid_period: "36个月", "24个月", "五年", "三年", "12个月"
-      Chinese months: "两个月" (=2), "三个月" (=3)
-    """
-    text = f"{name} {valid_period}"
-    # strip full dates first: "2029年12月31日" must not yield "12月" as the period
-    text = re.sub(r"\d{4}年\d{1,2}月\d{1,2}日", " ", text)
-    # yearly/half-year packs: "流量年包" (=12), "流量半年包" (=6) — check
-    # 半年包 before 年包 since it contains the substring
-    if re.search(r"半年包", name):
-        return 6
-    if re.search(r"年包", name):
-        return 12
-    # digit months: "36个月", "24月", "/24个月"
-    m = re.search(r"/?(\d+)\s*个?月", text)
-    if m:
-        return int(m.group(1))
-    # Arabic-digit years: "3年期", "3200元3年期" — limited to 1-5 years to
-    # avoid matching dates like "2029年12月31日"
-    m = re.search(r"([1-5])\s*年期?", text)
-    if m:
-        return int(m.group(1)) * 12
-    # Chinese year: "三年期", "五年", "两年" — must be followed by 年
-    # (not just 月) to avoid false match on "两个月"
-    m = re.search(r"(一|两|二|三|四|五)\s*年(?:期|)?", text)
-    if m:
-        return _CN_YEAR_MONTHS.get(m.group(1))
-    # Chinese months: "两个月", "三个月" (value from _CN_DIGIT_MONTHS)
-    m = re.search(r"(一|两|二|三|四|五|六|七|八|九|十|十一|十二)\s*个月", text)
-    if m:
-        return _CN_DIGIT_MONTHS.get(m.group(1))
-    return None
-
-
-def normalize_monthly_fee(row: dict[str, Any]) -> dict[str, Any]:
-    """Convert multi-period total fees to equivalent monthly rates.
-
-    Returns the row with added fields:
-      - monthly_fee: the effective monthly fee (折算 or original)
-      - original_fee: the raw fee before normalization (None if unchanged)
-      - fee_type: "monthly" | "total_period" | "prepaid_monthly_return"
-      - billing_period: str for UI display, e.g. "五年期", "36个月", "24月"
-    """
-    out = dict(row)
-    name = str(out.get("plan_name") or "")
-    valid_period = str(out.get("valid_period") or "")
-    raw_fee = out.get("monthly_fee")
-    fee_text = str(out.get("fee_text") or "")
-
-    out.setdefault("original_fee", None)
-    out.setdefault("fee_type", "monthly")
-    out.setdefault("billing_period", None)
-
-    if raw_fee is None or not isinstance(raw_fee, (int, float)) or raw_fee <= 0:
-        return out
-
-    # ── Priority 1: "月费由X优惠至Y元" → Y is the true monthly fee ──
-    m = re.search(r"月费由[\d.]+(?:元)?(?:优惠至?|降至|降为)(\d+(?:\.\d+)?)元?", name)
-    if m:
-        monthly = float(m.group(1))
-        out["original_fee"] = raw_fee if monthly != raw_fee else None
-        out["fee_type"] = "monthly"
-        out["monthly_fee"] = monthly
-        return out
-
-    # ── Priority 2: "预存X元月返Y元" → Y is the effective monthly fee ──
-    m = re.search(r"月返(\d+(?:\.\d+)?)元", name)
-    if m:
-        monthly = float(m.group(1))
-        out["original_fee"] = raw_fee
-        out["fee_type"] = "prepaid_monthly_return"
-        out["monthly_fee"] = monthly
-        # billing period from name suffix like "-24月" or valid_period
-        mp = re.search(r"-(\d+)\s*月", name)
-        if mp:
-            out["billing_period"] = f"{mp.group(1)}个月"
-        else:
-            months = _extract_period_months(name, valid_period)
-            if months:
-                out["billing_period"] = f"{months}个月"
-        return out
-
-    # ── Priority 3: total price ÷ period months ──
-    # Only apply when the plan name has strong multi-period总价 signals to
-    # avoid converting a genuine monthly fee that happens to contain digit
-    # periods (e.g. a 159元/月 plan mentioned "24个月" in valid_period).
-    months = _extract_period_months(name, valid_period)
-    is_total = (
-        "趸交" in name
-        or re.search(r"\d+(?:\.\d+)?元\s*/?\s*\d+\s*个?月", name) is not None
-        # 年期/年/两年 etc. — name only, valid_period may carry "两年。到期…"
-        # for plain monthly plans, so never use valid_period for this signal
-        or re.search(r"(?:一|两|二|三|四|五|[1-5])\s*年(?:期|合约)?", name) is not None
-        or re.search(r"年包|半年包", name) is not None
-    )
-    if months and months > 0 and raw_fee > 100 and is_total:
-        monthly = round(raw_fee / months, 1)
-        # build billing_period label
-        # prefer explicit "X元/N个月" or "X元N年期" from the name
-        m = re.search(r"(\d+(?:\.\d+)?)元\s*/?\s*(\d+)\s*个?月", name)
-        if m:
-            out["billing_period"] = f"{m.group(2)}个月"
-        else:
-            m = re.search(r"(一|两|二|三|四|五|[1-5])\s*年期", name)
-            if m:
-                out["billing_period"] = f"{m.group(1)}年期"
-            elif months >= 12 and months % 12 == 0:
-                yrs = months // 12
-                out["billing_period"] = f"{yrs}年" if yrs > 1 else "1年"
-            else:
-                out["billing_period"] = f"{months}个月"
-        out["original_fee"] = raw_fee
-        out["fee_type"] = "total_period"
-        out["monthly_fee"] = monthly
-        return out
-
-    # ── No normalization needed ──
-    return out
-
-
 def quality_flags(row: dict[str, Any]) -> list[str]:
-    """Deterministic data-quality checks. Flagged records never default-show.
-
-    Catches parser bugs the reviewer model cannot see by reading a diff:
-    e.g. a traffic value of 1024/4096 means the source unit was MB, not GB.
-    """
-    flags: list[str] = []
-    traffic = row.get("general_traffic_gb")
-    fee = row.get("monthly_fee")
-    name = str(row.get("plan_name") or "")
-    content = str(row.get("service_content") or "")
-    text = f"{name} {content}"
-
-    if traffic is not None and traffic > 512:
-        # >512 GB monthly is implausible unless the text explicitly says so.
-        # TB/T 也是合法显式单位：1T→1024GB（FWA 真实详情卡），不能按“>512 未解释”拦截。
-        explicit_traffic = re.search(
-            r"(?:\d+(?:\.\d+)?\s*(?:TB|T)(?![0-9A-Za-z])|"
-            r"(?:[5-9]\d{2,}|\d{4,})\s*(?:GB|G)(?![0-9A-Za-z]))",
-            text,
-            re.IGNORECASE,
-        )
-        if not explicit_traffic:
-            flags.append("traffic_unit_suspect")
-    if fee is not None and fee > 1000:
-        # After normalize_monthly_fee, monthly_fee is the effective monthly
-        # rate.  Only flag if no normalization happened (original_fee is None
-        # means the fee was already monthly).
-        orig = row.get("original_fee")
-        if orig is None and fee > 1000:
-            flags.append("fee_outlier")
+    """Keep uncertain evidence visible without using it for recommendations."""
+    out = row if "traffic_flags" in row else normalize_monthly_fee(row)
+    flags = list(out.get("fee_flags", []))
+    flags.extend(out["traffic_flags"] if "traffic_flags" in out else traffic_facts(out)["traffic_flags"])
+    if (out.get("monthly_fee") or 0) > 1000 and out.get("original_fee") is None:
+        flags.append("fee_outlier")
     return flags
 
 
-BROADBAND_KEYWORDS = ["宽带", "光纤", "FTTH", "全光", "单宽", "方宽", "长宽"]
+BROADBAND_KEYWORDS = ["宽带", "光纤", "FTTH", "FTTR", "全光", "单宽", "方宽", "长宽", "FWA", "HFC", "ADSL"]
 
 # 提速/加装/子产品/附加服务不含宽带线路本体（2026-08-12 分类审计 26 条实锤）：
 # - 电信提速包/提速小合约/上行提速/提速到（千兆提速包、200M提速到300M宽带提速包）：仅速率
@@ -332,7 +146,7 @@ BROADBAND_CONTENT_PATTERN = re.compile(
     r"\d+(?:\.\d+)?\s*M\s*宽带"
     r"|宽带(?:融合|套餐|提速|包年|包月|一年|两年|单月|光网|千兆|速率|光纤)"
     r"|(?:含|加装|叠加|绑定|融合|赠送|送|提供|可办理|可叠加|开通|办理|新增|增配|第二条|含一条)[^，。；（）]{0,10}宽带"
-    r"|光纤|FTTH|FTTR|全光|单宽|方宽|长宽"
+    r"|光纤|FTTH|FTTR|全光|单宽|方宽|长宽|HFC网络|ADSL|无线宽带"
 )
 BROADBAND_NEGATION_PREFIX = (
     "不可", "不支持", "不含", "不能", "无需", "不得", "互斥", "禁止", "排除", "不适用", "无法", "不提供",
@@ -405,79 +219,64 @@ def _is_mobile_speed_context(text: str, match_start: int) -> bool:
     return bool(MOBILE_SPEED_MARKERS.search(pre))
 
 
-def extract_access_method(row: dict[str, Any]) -> str | None:
-    """接入方式归一化：FTTR / 光纤 / 同轴(HFC) / 无线(FWA) / ADSL；无线索返回 None。"""
+SPEED = re.compile(r"(\d+(?:\.\d+)?)\s*(Gbps|Mbps|M)(?![0-9A-Za-z])|千兆|万兆", re.I)
+
+
+def access_options(row: dict[str, Any]) -> list[dict[str, Any]]:
+    """Keep uplink and downlink paired with the same access technology."""
     if not row.get("is_broadband"):
-        return None
-    for field in ("broadband", "plan_name", "service_content"):
-        text = str(row.get(field) or "")[:400]
-        for label, pattern in ACCESS_METHOD_RULES:
-            if pattern.search(text):
-                return label
-    return None
+        return []
+    parts = [str(row.get(field) or "") for field in ("broadband", "plan_name", "service_content")]
+    methods = [label for label, pattern in ACCESS_METHOD_RULES if any(pattern.search(t) for t in parts)]
+    options = {key: {"access_method": key, "broadband_mbps": None, "upload_mbps": None}
+               for key in methods or [None]}
+    for index, text in enumerate(parts):
+        for segment in re.split(r"[；;。\n]|[，,](?=\s*(?:HFC|FTTH|FTTR|ADSL|光纤|同轴))", text, flags=re.I):
+            labels = [label for label, pattern in ACCESS_METHOD_RULES if pattern.search(segment)]
+            if not labels and len(options) > 1:
+                continue
+            item = options[labels[0] if labels else next(iter(options))]
+            for m in SPEED.finditer(segment):
+                if _is_mobile_speed_context(segment, m.start()):
+                    continue
+                prefix = segment[max(0, m.start() - 14):m.start()]
+                suffix = segment[m.end():m.end() + 5]
+                if index == 2 and not re.search(r"宽带|加装|上行|下行|上传|下载|带宽|提速|光纤|速率|光网", prefix + suffix):
+                    continue
+                up = bool(re.search(r"(?:上行|上传)[^，。；、/（）]{0,8}$", prefix))
+                key = "upload_mbps" if up else "broadband_mbps"
+                speed = 1000 if m[0] == "千兆" else 10000
+                if m[1]:
+                    speed = round(float(m[1]) * (1000 if m[2].upper() == "GBPS" else 1))
+                if item[key] is None:
+                    item[key] = speed
+    return list(options.values())
+
+
+def extract_access_method(row: dict[str, Any]) -> str | None:
+    return next((item["access_method"] for item in access_options(row)), None)
 
 
 def extract_broadband_mbps(row: dict[str, Any]) -> int | None:
-    """下行带宽（Mbps）。从 broadband 字段/套餐名/资费内容提取并取最大值。
+    return next((item["broadband_mbps"] for item in access_options(row)), None)
 
-    规则：
-      - broadband 字段与套餐名中的 ``N M`` 直接识别（1000M、1000M（上行40M）、一条1000M宽带）；
-      - ``千兆``/``万兆`` 映射 1000/10000；``N Gbps`` 按 1000 倍换算（``5G套餐`` 里的 5G 不换算）；
-      - 前两层未命中时，仅在 service_content 的带宽语境（下行/提速/速率/带宽）附近识别，
-        避免把流量数字（20GB）误当带宽。
-    """
-    if not row.get("is_broadband"):
-        return None
-    bb = str(row.get("broadband") or "")
-    name = str(row.get("plan_name") or "")
-    content = str(row.get("service_content") or "")[:400]
 
-    candidates: list[float] = []
-    for text in (bb, name):
-        for m in re.finditer(r"(\d+(?:\.\d+)?)\s*M(?![0-9A-Za-z])", text):
-            if not _is_mobile_speed_context(text, m.start()):
-                candidates.append(float(m.group(1)))
-        for m in re.finditer(r"(\d+(?:\.\d+)?)\s*Gbps?(?![0-9A-Za-z])", text, re.IGNORECASE):
-            if not _is_mobile_speed_context(text, m.start()):
-                candidates.append(float(m.group(1)) * 1000)
-        if "千兆" in text:
-            candidates.append(1000.0)
-        if "万兆" in text:
-            candidates.append(10000.0)
-
-    if not candidates:
-        for m in re.finditer(
-            r"(?:下行(?:最高|速率|可达)?|提速(?:至|到)?|速率|带宽)"
-            r"[^，。；（）]{0,10}?(\d+(?:\.\d+)?)\s*Mbps?(?![0-9A-Za-z])",
-            content,
-            re.IGNORECASE,
-        ):
-            if not _is_mobile_speed_context(content, m.start()):
-                candidates.append(float(m.group(1)))
-        for m in re.finditer(
-            r"(?:下行(?:最高|速率|可达)?|提速(?:至|到)?|速率|带宽)"
-            r"[^，。；（）]{0,10}?(\d+(?:\.\d+)?)\s*(?:Gbps?|GB)(?![0-9A-Za-z])",
-            content,
-            re.IGNORECASE,
-        ):
-            if not _is_mobile_speed_context(content, m.start()):
-                candidates.append(float(m.group(1)) * 1000)
-        # 宽带实体语境：加装/第二条/含一条…后紧跟的带宽数字（bb 字段被截断时兜底）
-        for m in re.finditer(
-            r"(?:宽带|光网|光纤|加装|第二条|一条|含一条|包含|含)[^，。；（）]{0,10}?"
-            r"(\d+(?:\.\d+)?)\s*M(?![0-9A-Za-z])",
-            content,
-        ):
-            if not _is_mobile_speed_context(content, m.start()):
-                candidates.append(float(m.group(1)))
-
-    if not candidates:
-        return None
-    return int(round(max(candidates)))
+def recommendation_eligible(row: dict[str, Any]) -> bool:
+    """User-adjustable limits apply only after basic comparability checks."""
+    return (
+        row.get("plan_type") in {"套餐", "流量包"}
+        and not any(row.get(key) for key in (
+            "excluded_phone_contract", "excluded_campus", "excluded_high_fee",
+            "restricted", "quality_flags", "contract", "contract_months", "monthly_return", "prepaid_fee",
+        ))
+        and (row.get("monthly_fee") or 0) > 0
+        and (row.get("monthly_general_gb") or 0) > 0
+        and row.get("cny_per_gb") is not None
+    )
 
 
 def classify(row: dict[str, Any]) -> dict[str, Any]:
-    """Return (publishable, default_show, reason)."""
+    """Attach tariff evidence, publication exclusions and configurable defaults."""
     out = fix_region(row)
     out = normalize_monthly_fee(out)
     # plan_type 语义规整（2026-08-12 分类审计 7 条实锤）：
@@ -493,38 +292,34 @@ def classify(row: dict[str, Any]) -> dict[str, Any]:
             out["plan_type"] = "流量包"
         elif NON_DATA_PACK_NAME_RE.search(_name):
             out["plan_type"] = "套餐"
-    out["excluded_phone_contract"] = has_strong_contract(out)
-    out["restricted"] = is_restricted(out)
+    # Legacy releases used one flag for both purchase offers and ordinary commitments.
+    # Rebuild that distinction from the original terms when replaying a snapshot.
+    purchase = phone_contract(out)
+    out["excluded_phone_contract"] = FILTERS["publication_rules"]["exclude_phone_contract"] and purchase
+    out["contract"] = bool(purchase or out.get("contract") or re.search(r"合约|预存", _name))
+    out["audiences"] = audiences(out)
+    out.update(region_restrictions(out))
+    out["restricted"] = is_restricted(out) or bool(out["audiences"])
+    out.update(traffic_facts(out))
     out["quality_flags"] = quality_flags(out)
     out["is_broadband"] = is_broadband(out)
     out["excluded_campus"] = is_campus_broadband(out)
-    # 月租 > 200 元的高端套餐不进 Pages（用户要求：非富即贵系列不展示）
-    out["excluded_high_fee"] = bool(
-        out.get("monthly_fee") is not None and out.get("monthly_fee") > 200
-    )
-    out["broadband_mbps"] = extract_broadband_mbps(out)
-    out["access_method"] = extract_access_method(out)
+    fee = out["monthly_fee"]
+    out["excluded_high_fee"] = fee is not None and fee > FILTERS["publication_rules"]["monthly_fee_max"]
+    options = access_options(out)
+    out["access_options"] = options
+    out["access_methods"] = [item["access_method"] for item in options if item["access_method"]]
+    for key in ("access_method", "broadband_mbps", "upload_mbps"):
+        out[key] = options[0][key] if options else None
 
-    plan_type = str(out.get("plan_type") or "套餐")
-    fee = out.get("monthly_fee")
-    traffic = out.get("general_traffic_gb")
-    fee_ok = fee is not None and 0 < fee <= 69
-    traffic_ok = traffic is not None and traffic >= 20
-
-    default_show = False
-    if plan_type == "流量包":
-        # cost-effective data pack: >=10 GB, <=1 CNY/GB, fee <= 30
-        fee_pack_ok = fee is not None and 0 < fee <= 30
-        traffic_pack_ok = traffic is not None and traffic >= 10
-        per_gb = (fee / traffic) if fee is not None and traffic else None
-        if fee_pack_ok and traffic_pack_ok and per_gb is not None and per_gb <= 1.0:
-            default_show = True
-    elif plan_type == "套餐":
-        default_show = fee_ok and traffic_ok
-
-    out["default_show"] = bool(
-        default_show and not out["excluded_phone_contract"] and not out["restricted"]
-        and not out["quality_flags"]
+    out["recommendation_eligible"] = recommendation_eligible(out)
+    requirement = "data_pack_requirement" if out.get("plan_type") == "流量包" else "plan_requirement"
+    limits = FILTERS["default_display"][requirement]
+    out["default_show"] = (
+        out["recommendation_eligible"]
+        and fee <= limits["monthly_fee_max"]
+        and out["monthly_general_gb"] >= limits["general_traffic_gb_min"]
+        and ("max_cny_per_gb" not in limits or out["cny_per_gb"] <= limits["max_cny_per_gb"])
     )
     return out
 
@@ -542,9 +337,7 @@ def main() -> int:
         print(f"FAIL: only {len(rows)} raw rows (< {args.min_records})", file=sys.stderr)
         return 2
 
-    rows = dedupe(rows)
-    classified = [classify(r) for r in rows]
-    classified.sort(key=lambda r: (r["default_show"] is False, r.get("source") or "", r.get("monthly_fee") or 0))
+    classified = dedupe(rows)
 
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)

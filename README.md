@@ -14,39 +14,38 @@
 | 中国电信 | `www.189.cn/tariffZone/` | 瑞数(Riversafe)反爬，需 `playwright==1.61.0` + 对应 chromium |
 | 中国广电 | `m.10099.com.cn/costNotice/` | 直接调用 `/contact-web/api/goods/*` API（POST JSON） |
 
-## 发布规则
+## 资费筛选
 
-- **排除**：充话费送手机 / 买手机必须用多少钱以上档位套餐的合约机套餐（`excluded_phone_contract`）；校园专属宽带（校园/高校/学生 限定，如"校园宽带""沃派校园专属"）仅限高校区域办理，不进入 Pages（`excluded_campus`）。
-- **广电年付档位价**：产品名"一年…XX元档"（如 靓号宽带双享包48元档）以档位价/12 作为月租，源站 API 的 productPrice 对档位产品返回统一基础价不可靠。
-- **默认展示**：
-  - 套餐：通用非定向流量 `>= 20G` 且月租 `<= 69 元`；
-  - 流量包：通用流量 `>= 10G`、费用 `<= 30 元`、每 GB `<= 1 元`（高性价比选装包）。
-- **宽带套餐**（`is_broadband`，独立「宽带套餐」视图）：带 **带宽大小**（`broadband_mbps`，从 `broadband` 字段/套餐名/资费内容提取，移网峰值速率不计入）与 **接入方式**（`access_method`：光纤 / FTTR / 同轴(HFC) / 无线(FWA) / ADSL），前端独立筛选（带宽下限/接入方式）与排序。
-- 详情见 `config/filter_conditions.json` 与 `scripts/merge_data.py`。
+- 默认推荐要求在售、没有已知办理门槛、费用和月通用流量可比。套餐初始条件为每月不超过 69 元、至少 20 GB。流量包为每月不超过 30 元、至少 10 GB、每 GB 不超过 1 元。修改上限可以放宽结果。重置常用条件保留运营商、地区等核心选择。
+- 全部资费可查询受限、预存、普通合约、待核、已下线等记录。明确购机绑定、校园专属宽带、可确认月租高于 200 元的产品不进入公开数据。按北京时间核对上下线日期，下线当天可见，页面跨日重新判断。
+- 宽带的接入方式与上下行速度按同一网络匹配。手机通用流量和定向、地区、夜间、副卡、赠送、固定无线宽带分别标记。年包按总费用和同期流量计算单价，缺少计费或额度周期时保留原始数据供核对。预存返还金额单列。
+- 三种视图各有独立筛选和最多五级排序。筛选历史仅保存在当前浏览器。详情显示资费依据、备案号、同系列档位、最近核验时间及运营商公示入口。
+- 默认阈值和筛选控件见 [筛选配置](config/filter_conditions.json)。业务规则见 [计费与流量](scripts/tariff.py)、[分类](scripts/merge_data.py) 和 [发布与身份核对](scripts/catalog.py)。
 
-## 工作流
+## 采集、恢复和发布
 
-> 仓库配置将主流水线放在 `.cnb.yml`；GitHub `ci.yml` 的 CI job 为 `if: false`，远端运行状态本次未验证。
+CNB 的手动入口与每月 7 日、22 日北京时间 04:00 的定时入口共用同一流程。四源并行，按上次验证快照中的缺口调整采集顺序，按批保存进度和完成状态。软超时会停止继续抓取，外部网络和浏览器清理可能额外耗时。
 
-| 工作流 | 触发 | 作用 |
-|---|---|---|
-| Crawl Unicom / Broadnet / Mobile / Telecom | 定时(每日 2 次) + 手动 | 经 Mihomo 代理抓取，产出 artifact |
-| Merge and Filter | 爬虫完成后 | 合并 4 源、去重、应用发布规则、打 Release |
-| Deploy Pages | Release 后 | 生成静态站点并部署 GitHub Pages |
-| CI | 保留 push/PR 声明，job 为 `if: false` | 保留 py_compile + workflow 语法校验 + 冒烟测试定义，但该 GitHub job 不执行 |
-| AI Repair Sim | 手动 + Watchdog | 自发现自修复（OpenCode 生成 patch → 校验 → 评审 → 合入） |
-| Self-Repair Watchdog | 每 30 分钟 | 检测爬虫失败并触发有界 AI 修复 |
+1. 从完整的不可变 Release 读取上次公开全量。按运营商、地区、产品标识、适用人群、周期和渠道保留不同档位。不同证据发生冲突时保留各条记录，暂停推荐。
+2. 单源中断、缺失地区、原来至少 10 条的地区剩余不足 65% 时，保留该运营商缺失的历史记录，最长距上次核验 35 天。保留记录标为历史并退出推荐。完整采集后允许移除下架产品。四源均无有效数据时停止发布。
+3. 统一构建公开全量 `filtered.json`、推荐子集 `latest.json`、每个运营商最多 100 条的补采队列 `gaps.json`，以及记录各源数量、采集状态和文件摘要的 `manifest.json`。重发使用原始采集时间。CNB 采集与 GitHub 的重算入口共用该构建程序。
+4. 在本地预览站逐页核对全部资费、推荐和宽带视图，以及详情中的备案号和公示链接。部署后对照清单核对数据、页面、脚本、样式和配置。GitHub Pages 使用对应版本的站点压缩包，CNB 另外核验 Cloudflare 和镜像站点。
 
 ## 本地运行
 
 ```bash
-pip install -r requirements.txt
+pip install -r requirements.txt playwright==1.61.0
+python -m playwright install chromium-headless-shell
 python scripts/crawl_unicom.py --output data/unicom.json
 python scripts/crawl_broadnet.py --output data/broadnet.json
 # 电信/移动需 playwright==1.61.0 及对应 chromium
 python scripts/crawl_mobile.py --output data/mobile.json
 python scripts/crawl_telecom.py --output data/telecom.json
 python scripts/merge_data.py --data-dir data --output data/merged.json
+# 从已验证的全量快照生成本地预览，输出目录须为空
+python scripts/prepare_pages_payload.py --input data/merged.json --site dist/preview
+python scripts/verify_pages_ui.py --site dist/preview --output dist/check.json
+node --test tests/pages_ui.test.js
 ```
 
 ## 仓库 Secrets

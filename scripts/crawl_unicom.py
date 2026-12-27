@@ -12,16 +12,17 @@ No login required. Works over the mihomo proxy via standard env vars.
 from __future__ import annotations
 
 import argparse
-import json
-import os
 import re
 import sys
-import time
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 
 import requests
+
+if __package__:
+    from .collection_state import Collection, traffic_gb as _to_gb, traffic_cell
+else:
+    from collection_state import Collection, traffic_gb as _to_gb, traffic_cell
 
 BASE = "https://mxx.client.10010.com/servicequerybusiness"
 SOURCE = "中国联通"
@@ -41,7 +42,7 @@ def session() -> requests.Session:
     return s
 
 
-def post(s: requests.Session, path: str, params: dict[str, str]) -> dict[str, Any]:
+def post(s: requests.Session, path: str, params: dict[str, str], state: Collection) -> dict[str, Any]:
     body = {
         "duanlianjieabc": "",
         "channelCode": "",
@@ -55,7 +56,8 @@ def post(s: requests.Session, path: str, params: dict[str, str]) -> dict[str, An
     }
     for attempt in range(4):
         try:
-            resp = s.post(f"{BASE}/{path}", data=body, timeout=30)
+            resp = s.post(f"{BASE}/{path}", data=body, timeout=state.remaining(30))
+            resp.raise_for_status()
             data = resp.json()
             if data.get("code") == "0000":
                 return data
@@ -65,64 +67,85 @@ def post(s: requests.Session, path: str, params: dict[str, str]) -> dict[str, An
         except (requests.RequestException, ValueError, RuntimeError) as exc:
             if attempt == 3:
                 raise
-            print(f"  retry {attempt + 1} after {type(exc).__name__}: {exc}")
-            time.sleep(3 * (attempt + 1))
+            print(f"  retry {attempt + 1} after {type(exc).__name__}")
+            state.pause(3 * (attempt + 1))
     raise RuntimeError("unreachable")
 
 
-def fetch_plans(s: requests.Session, province_id: str, city_id: str, deadline: float | None = None) -> list[dict[str, Any]]:
-    """Fetch all mobile plans (套餐/移网) for one region."""
-    rows: list[dict[str, Any]] = []
-    # all ids for 套餐->移网
-    for tariff_attributes, scope in (("1", "本省"), ("2", "全国")):
-        for first_level, first_name, second_level, second_name in (
-            ("1", "套餐", "1001", "移网"),
-            ("1", "套餐", "1002", "宽带"),
-            ("1", "套餐", "1004", "融合"),
-            ("2", "加装包", "2001", "流量包"),
-        ):
-            params: dict[str, str] = {
-                "tariffAttributes": tariff_attributes,
-                "firstLevel": first_level,
-                "secondLevel": second_level,
+def fetch_plans(s, province_id, city_id, state: Collection, delay: float) -> None:
+    """Process each detail batch before the next request can time out."""
+    categories = [
+        ("1", "1001", "套餐/移网"), ("1", "1002", "套餐/宽带"),
+        ("1", "1004", "套餐/融合"), ("2", "2001", "加装包/流量包"),
+    ]
+    for region in sorted(("北京", "全国"), key=state.region_priority):
+        region_params = {"provinceId": province_id, "cityId": city_id} if region == "北京" else {}
+        priority_ids = {str(g.get("source_product_id")) for g in state.gaps if g.get("region") == region}
+        order = sorted(categories, key=lambda c: state.category_priority(
+            region, c[2], "套餐" if c[0] == "1" else "流量包"))
+        for first, second, category in order:
+            params = {
+                "tariffAttributes": "1" if region == "北京" else "2",
+                "firstLevel": first, "secondLevel": second,
+                "provinceId": "", "cityId": "", **region_params,
             }
-            if tariff_attributes == "1":
-                params["provinceId"] = province_id
-                params["cityId"] = city_id
-            else:
-                params["provinceId"] = ""
-            params["cityId"] = ""
-            print(f"  fetching {scope}/{first_name}/{second_level}")
-            data = post(s, "queryTariffNew/threeLevelName", params)
-            ids = [item["id"] for item in data.get("data", {}).get("dataList", [])]
-            if not ids:
-                print(f"  no plans: {scope}/{first_name}/{second_name}")
-                continue
-            # operateData expects underscore-joined ids; batch up to 50 per call
-            for i in range(0, len(ids), 50):
-                batch = ids[i : i + 50]
-                detail = post(
-                    s,
-                    f"queryTariffNew/operateData/{'_'.join(batch)}",
-                    {
-                        "page": "1",
-                        "size": str(len(batch)),
-                        **({"provinceId": province_id, "cityId": city_id} if tariff_attributes == "1" else {}),
-                    },
-                )
-                for record in detail.get("data", {}).get("dataList", []):
-                    if not isinstance(record, dict):
-                        print(f"  skip non-dict record: {str(record)[:80]}")
+            label = f"{region}/{category}"
+            try:
+                data = post(s, "queryTariffNew/threeLevelName", params, state)
+                items = data["data"]["dataList"]
+                if not isinstance(items, list):
+                    raise ValueError("invalid ID list")
+                ids = []
+                for item in items:
+                    key = item.get("id") if isinstance(item, dict) else None
+                    if key is None or not re.fullmatch(r"[A-Za-z0-9_-]+", str(key)):
+                        state.issue(f"invalid_id:{label}")
                         continue
-                    rows.append((record, scope, f"{first_name}/{second_name}"))
-                print(f"  {scope} {first_name}/{second_name}: +{len(batch)} (total {len(rows)})")
-                time.sleep(1)
-                # 批间软超时：main 的 deadline 检查在本函数完整返回后才轮得到，
-                # 必须在批循环内部检查才能真正防住接口挂死
-                if deadline is not None and time.monotonic() > deadline:
-                    print(f"SOFT-TIMEOUT in fetch_plans: returning {len(rows)} rows early")
-                    return rows
-    return rows
+                    ids.append(str(key))
+                # Only request IDs returned by this source, never IDs taken from a gap report.
+                ids = sorted(dict.fromkeys(ids), key=lambda key: key not in priority_ids)
+                for i in range(0, len(ids), 50):
+                    batch = ids[i:i + 50]
+                    data = post(s, f"queryTariffNew/operateData/{'_'.join(batch)}",
+                                {"page": "1", "size": str(len(batch)), **region_params}, state)
+                    records = data["data"]["dataList"]
+                    if not isinstance(records, list):
+                        raise ValueError("invalid detail list")
+                    found = set()
+                    for raw in records:
+                        if not isinstance(raw, dict) or not isinstance(raw.get("detailsList"), list) or not raw["detailsList"]:
+                            state.issue(f"missing_details:{label}")
+                            continue
+                        if raw.get("id") is not None:
+                            found.add(str(raw["id"]))
+                        for detail in raw["detailsList"]:
+                            if not isinstance(detail, dict):
+                                state.issue(f"invalid_detail:{label}")
+                                continue
+                            row = normalize({**raw, "detailsList": [detail]}, region, category)
+                            if not row["plan_name"]:
+                                state.issue(f"missing_name:{label}")
+                                continue
+                            state.rows.append(row)
+                    if len(records) < len(batch) or (found and not found.issuperset(batch)):
+                        state.issue(f"short_batch:{label}")
+                    state.checkpoint()
+                    print(f"  {label}: +{len(records)} (total {len(state.rows)})")
+                    state.pause(delay)
+            except (requests.RequestException, ValueError, RuntimeError, KeyError, TypeError) as exc:
+                state.issue(f"{label}:{type(exc).__name__}")
+
+
+def _traffic_text(detail, key, unit_key):
+    value = detail.get(key)
+    if value is None:
+        return ""
+    value = str(value).strip()
+    return value + str(detail.get(unit_key) or "").strip() if re.fullmatch(r"\d+(\.\d+)?", value) else value
+
+
+def _traffic_amount(text):
+    return float(text) if re.fullmatch(r"\d+(\.\d+)?", text) else traffic_cell(text)
 
 
 def normalize(raw: dict[str, Any], scope: str, category: str) -> dict[str, Any]:
@@ -130,22 +153,15 @@ def normalize(raw: dict[str, Any], scope: str, category: str) -> dict[str, Any]:
     detail = details[0] if isinstance(details, list) and details and isinstance(details[0], dict) else {}
     name = str(raw.get("name") or detail.get("name") or "").strip()
     report_no = str(raw.get("reportNo") or detail.get("reportNo") or "").strip()
-    fee_text = str(detail.get("feesStandard") or "").strip()
-    fee = None
-    m = re.search(r"(\d+(?:\.\d+)?)", fee_text)
-    if m:
-        fee = float(m.group(1))
-    traffic_text = str(detail.get("commonData") or "").strip()
-    traffic = None
-    m = re.search(r"(\d+(?:\.\d+)?)", traffic_text)
-    if m:
-        traffic = _to_gb(float(m.group(1)), str(detail.get("dataUnit") or "GB"))
-    orient_text = str(detail.get("orientTraffic") or "").strip()
-    orient = None
-    m = re.search(r"(\d+(?:\.\d+)?)", orient_text)
-    if m:
-        orient = _to_gb(float(m.group(1)), str(detail.get("orientTrafficUnit") or "GB"))
-    voice_text = str(detail.get("minute") or "").strip()
+    price = detail.get("feesStandard")
+    fee_text = str(price).strip() if price is not None else ""
+    match = re.search(r"(\d+(?:\.\d+)?)\s*元", fee_text) or re.fullmatch(r"(\d+(?:\.\d+)?)", fee_text)
+    fee = float(match[1]) if match else None
+    traffic_text = _traffic_text(detail, "commonData", "dataUnit")
+    orient_text = _traffic_text(detail, "orientTraffic", "orientTrafficUnit")
+    traffic = _traffic_amount(traffic_text)
+    orient = _traffic_amount(orient_text)
+    voice_text = str(detail.get("minute", "")).strip()
     voice = None
     m = re.search(r"(\d+(?:\.\d+)?)", voice_text)
     if m:
@@ -157,7 +173,7 @@ def normalize(raw: dict[str, Any], scope: str, category: str) -> dict[str, Any]:
             broadband = name
         else:
             broadband = ""
-    service_content = str(detail.get("serviceContent") or "").strip()
+    raw_service_content = str(detail.get("serviceContent") or "").strip()
     # fold the numeric traffic/voice facts into service_content so downstream
     # quality checks and the UI have text evidence (e.g. 臻宽带 1000GB fusion)
     feature_parts = []
@@ -168,13 +184,17 @@ def normalize(raw: dict[str, Any], scope: str, category: str) -> dict[str, Any]:
     if voice:
         feature_parts.append(f"语音{voice:g}分钟")
     feature_prefix = "、".join(feature_parts)
-    service_content = " ".join(x for x in (feature_prefix, service_content) if x)
+    service_content = " ".join(x for x in (feature_prefix, raw_service_content) if x)
     overage = str(detail.get("extraFees") or "").strip()
     return {
         "source": SOURCE,
         "atomic_source_names": [SOURCE_SHORT],
         "plan_name": name,
         "report_no": report_no,
+        "source_product_id": str(raw["id"]).strip() if raw.get("id") is not None else "",
+        "source_category": category,
+        "raw_service_content": raw_service_content,
+        "raw_traffic_text": traffic_text,
         "region": "全国" if scope == "全国" else "北京",
         "plan_type": "套餐" if category.startswith("套餐") else "流量包",
         "monthly_fee": fee,
@@ -200,21 +220,9 @@ def normalize(raw: dict[str, Any], scope: str, category: str) -> dict[str, Any]:
 
 def _to_float(value: Any) -> float | None:
     try:
-        return float(str(value or "").strip() or 0)
-    except ValueError:
+        return float(value)
+    except (TypeError, ValueError):
         return None
-
-
-def _to_gb(value: float, unit: str) -> float:
-    """Normalize a traffic amount to GB, honoring the source's unit field."""
-    unit = (unit or "GB").strip().upper()
-    if unit in ("MB", "M"):
-        return round(value / 1024, 2)
-    if unit in ("KB", "K"):
-        return round(value / 1024 / 1024, 4)
-    if unit in ("TB", "T"):
-        return round(value * 1024, 2)
-    return round(value, 2)
 
 
 CONTRACT_KEYWORDS = [
@@ -260,37 +268,13 @@ def main() -> int:
     # 形态失败——外部强杀连 `|| echo` 都接不住，必须自己按时收场。
     parser.add_argument("--soft-limit", type=int, default=480)
     args = parser.parse_args()
-    deadline = time.monotonic() + args.soft_limit
 
-    out_path = Path(args.output)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+    def fetch(state):
+        with session() as s:
+            post(s, "queryTariffNew/indexData", {"provinceId": args.province_id, "cityId": args.city_id}, state)
+            fetch_plans(s, args.province_id, args.city_id, state, args.delay)
 
-    s = session()
-    index = post(s, "queryTariffNew/indexData", {"provinceId": args.province_id, "cityId": args.city_id})
-    prov_name = index.get("data", {}).get("userProName", "")
-    print(f"user region: {prov_name} ({args.province_id}/{args.city_id})")
-
-    rows: list[dict[str, Any]] = []
-    for raw, scope, category in fetch_plans(s, args.province_id, args.city_id, deadline=deadline):
-        record = normalize(raw, scope, category)
-        rows.append(record)
-        if time.monotonic() > deadline:
-            print(f"SOFT-TIMEOUT after {args.soft_limit}s: flushing {len(rows)} rows and exiting")
-            break
-        if args.delay > 0:
-            time.sleep(args.delay)
-
-    if len(rows) < args.min_records:
-        # 部分行也要落盘：三源合并按文件聚合，联通当轮缺席不应连已抓到的行一起丢
-        if rows:
-            out_path.write_text(json.dumps(rows, ensure_ascii=False, indent=1), encoding="utf-8")
-            print(f"wrote partial {len(rows)} rows to {out_path}")
-        print(f"FAIL: only {len(rows)} rows (< {args.min_records})", file=sys.stderr)
-        return 3 if time.monotonic() > deadline else 2
-
-    out_path.write_text(json.dumps(rows, ensure_ascii=False, indent=1), encoding="utf-8")
-    print(f"OK: {len(rows)} rows -> {out_path}")
-    return 0
+    return Collection(SOURCE, args).collect(fetch)
 
 
 if __name__ == "__main__":

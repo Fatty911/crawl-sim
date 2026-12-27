@@ -11,14 +11,17 @@ Tabs: 个人资费/政企资费, 全网资费/北京资费; waterfall layout, no
 from __future__ import annotations
 
 import argparse
-import json
+import asyncio
 import os
 import re
 import sys
-import time
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
+
+if __package__:
+    from .collection_state import Collection, traffic_cell
+else:
+    from collection_state import Collection, traffic_cell
 
 SOURCE = "中国移动"
 SOURCE_SHORT = "移动"
@@ -27,9 +30,9 @@ URL = "https://h.app.coc.10086.cn/cmcc-app/pc-pages/tariffZonePers.html"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
 
-def extract_cards(page) -> list[dict[str, Any]]:
+async def extract_cards(page) -> list[str]:
     """Parse waterfall cards from rendered DOM."""
-    return page.evaluate(
+    return await page.evaluate(
         """() => {
         const cards = [];
         for (const node of document.querySelectorAll('.tariff-item-container')) {
@@ -66,40 +69,32 @@ def parse_card(text: str) -> dict[str, Any] | None:
         return m.group(1).strip() if m else ""
 
     name = grab(r"^([^\n]+)")
-    fee_text = grab(r"资费标准:\s*([^\n]+)")
-    report_no = grab(r"方案编号:\s*([^\n]+)")
-    plan_type = grab(r"资费类型:\s*([^\n]+)")
-    use_scope = grab(r"适用范围:\s*([^\n]+)")
-    regions = grab(r"适用地区:\s*([^\n]+)")
-    sale_channel = grab(r"销售渠道:\s*([^\n]+)")
-    online = grab(r"上线日期:\s*([^\n]+)")
-    offline = grab(r"下线日期:\s*([^\n]+)")
-    valid = grab(r"有效期限:\s*([^\n]+)")
-    stay = grab(r"在网要求:\s*([^\n]+)")
-    breach = grab(r"违约责任:\s*([^\n]+)")
+    fee_text = grab(r"资费标准[:：]\s*([^\n]+)")
+    report_no = grab(r"方案编号[:：]\s*([^\n]+)")
+    plan_type = grab(r"资费类型[:：]\s*([^\n]+)")
+    use_scope = grab(r"适用范围[:：]\s*([^\n]+)")
+    sale_region = grab(r"适用地区[:：]\s*([^\n]+)")
+    sale_channel = grab(r"销售渠道[:：]\s*([^\n]+)")
+    online = grab(r"上线日期[:：]\s*([^\n]+)")
+    offline = grab(r"下线日期[:：]\s*([^\n]+)")
+    valid = grab(r"有效期限[:：]\s*([^\n]+)")
+    stay = grab(r"在网要求[:：]\s*([^\n]+)")
+    breach = grab(r"违约责任[:：]\s*([^\n]+)")
     broadband = grab(r"宽带\s*\n([^\n]+)")
-    overage = grab(r"超出资费说明:\s*([^\n]+)")
-    content = grab(r"其他服务内容:\s*([^\n]+)")
-    others = grab(r"其他说明:\s*([^\n]+)")
+    overage = grab(r"超出资费说明[:：]\s*([^\n]+)")
+    content = grab(r"其他服务内容[:：]\s*([^\n]+)")
+    others = grab(r"其他说明[:：]\s*([^\n]+)")
 
     # service features: 国内通话 / 国内通用流量 / 定向流量 / 权益 / 短信
     voice = None
-    traffic = None
-    orient = None
     m = re.search(r"国内通话\s*\n(\d+(?:\.\d+)?)\s*分钟", text)
     if m:
         voice = float(m.group(1))
-    m = re.search(r"国内通用流量\s*\n(\d+(?:\.\d+)?)\s*GB", text)
-    if m:
-        traffic = float(m.group(1))
-    m = re.search(r"定向流量\s*\n(\d+(?:\.\d+)?)\s*GB", text)
-    if m:
-        orient = float(m.group(1))
-
-    fee = None
-    m = re.search(r"(\d+(?:\.\d+)?)\s*元/(月|次|年)", fee_text)
-    if m:
-        fee = float(m.group(1))
+    raw_traffic = grab(r"国内通用流量\s*\n([^\n]+)")
+    traffic = traffic_cell(raw_traffic)
+    orient = traffic_cell(grab(r"定向流量\s*\n([^\n]+)"))
+    m = re.search(r"(\d+(?:\.\d+)?)\s*元\s*[/／]\s*(?:\d+)?(?:月|次|年|个月)", fee_text)
+    fee = float(m[1]) if m else None
 
     if not name:
         return None
@@ -119,7 +114,13 @@ def parse_card(text: str) -> dict[str, Any] | None:
         "atomic_source_names": [SOURCE_SHORT],
         "plan_name": name,
         "report_no": report_no,
-        "region": "全国" if "全网" in text else "北京",
+        "source_category": plan_type,
+        "raw_traffic_text": raw_traffic,
+        "raw_service_content": " ".join(x for x in (content, others) if x),
+        "stay_requirement": stay,
+        "breach_terms": breach,
+        "region": "全国" if sale_region in ("全国", "全网") else "北京",
+        "source_region": sale_region,
         "plan_type": "流量包" if re.search(r"(?<!含)(?:流量包|加量包|流量月包|加油包|流量年包|日租包|周包|小时包)", name) else "套餐",
         "monthly_fee": fee,
         "fee_text": fee_text,
@@ -171,7 +172,7 @@ def proxy_server() -> str | None:
     return None
 
 
-async def run() -> list[dict[str, Any]]:
+async def run(state: Collection) -> list[dict[str, Any]]:
     from playwright.async_api import async_playwright
 
     async with async_playwright() as p:
@@ -180,7 +181,7 @@ async def run() -> list[dict[str, Any]]:
         proxy = proxy_server()
         if proxy:
             ctx_kwargs["proxy"] = {"server": proxy}
-            print(f"  using proxy for playwright: {proxy}")
+            print("  using configured proxy for playwright")
         ctx = await browser.new_context(**ctx_kwargs)
         page = await ctx.new_page()
         # mobile page via airport nodes may render an empty shell on some nodes;
@@ -193,28 +194,36 @@ async def run() -> list[dict[str, Any]]:
                 loaded = True
                 break
             except Exception as exc:
-                print(f"  goto attempt {attempt + 1} failed: {type(exc).__name__}: {str(exc)[:120]}")
+                print(f"  goto attempt {attempt + 1} failed: {type(exc).__name__}")
                 await page.wait_for_timeout(8000)
         if not loaded:
             raise RuntimeError("mobile page unreachable via proxy after retries")
         page_url = page.url
         page_title = await page.title()
-        print(f"  mobile page url={page_url} title={page_title[:60]}")
+        print(f"  mobile page title={page_title[:60]}")
         if "tariffZonePers" not in page_url:
-            print("  WARNING: page redirected away from tariff zone, cards may be empty")
+            state.issue("unexpected_redirect")
+            await browser.close()
+            return state.rows
 
-        results: list[dict[str, Any]] = []
-        for range_tab, region in (("全网资费", "全国"), ("北京资费", "北京")):
-            collected: list[str] = []
+        tabs = [("全网资费", "全国"), ("北京资费", "北京")]
+        for range_tab, region in sorted(tabs, key=lambda t: state.region_priority(t[1])):
+            seen = set()
+            start = len(state.rows)
             for tab_attempt in range(3):
-                await page.evaluate(
+                clicked = await page.evaluate(
                     """(label) => {
                         const els = [...document.querySelectorAll('.range-tab')];
                         const t = els.find(e => (e.innerText||'').trim() === label);
-                        if (t) t.click();
+                        if (!t) return false;
+                        t.click();
+                        return true;
                     }""",
                     range_tab,
                 )
+                if not clicked:
+                    await page.wait_for_timeout(2000)
+                    continue
                 await page.wait_for_timeout(8000)
                 # 页面初始可能处于“未找到符合条件”空状态（实测 2026-08-11），
                 # 仅在列表为空时点击 资费类型=套餐 触发加载；列表已有卡则不点
@@ -226,7 +235,7 @@ async def run() -> list[dict[str, Any]]:
                     }"""
                 )
                 if empty_state:
-                    await page.evaluate(
+                    selected = await page.evaluate(
                         """() => {
                             const els = [...document.querySelectorAll('*')].filter(e => {
                                 return (e.childElementCount === 0) && (e.innerText||'').trim() === '套餐';
@@ -236,75 +245,45 @@ async def run() -> list[dict[str, Any]]:
                         }"""
                     )
                     await page.wait_for_timeout(8000)
-                    print(f"  {range_tab}: list was empty, clicked 套餐 type")
-                # scroll step by step, collecting cards at every stop (virtual scrolling);
-                # then scroll back to top and sweep down again to force all rows to render.
-                # small steps (800px) + render wait: waterfall layout drops cards on
-                # big jumps (芒果卡宽带版 曾被漏掉)
-                collected = []
+                    if selected:
+                        state.issue(f"limited_category:{region}")
+                # Save each visible batch before advancing a virtualized waterfall.
                 for sweep in range(2):
-                    prev = 0
+                    await page.evaluate("() => window.scrollTo(0, 0)")
+                    await page.wait_for_timeout(1500)
+                    stable = 0
                     for _ in range(60):
-                        raw_cards = await extract_cards(page)
-                        for text in raw_cards:
-                            if text not in collected:
-                                collected.append(text)
+                        before = len(seen)
+                        state.cards(await extract_cards(page), seen, region, parse_card)
+                        bottom = await page.evaluate(
+                            "() => window.scrollY + innerHeight >= document.documentElement.scrollHeight - 2")
+                        stable = stable + 1 if bottom and len(seen) == before else 0
+                        if stable >= 3:
+                            break
                         await page.mouse.wheel(0, 800)
                         await page.wait_for_timeout(700)
-                        cur = await page.evaluate("() => document.body.innerText.length")
-                        if cur == prev and not raw_cards:
-                            break
-                        prev = cur
-                    if sweep == 0:
-                        # jump back to top for the second sweep
-                        await page.evaluate("() => window.scrollTo(0, 0)")
-                        await page.wait_for_timeout(3000)
-                # final sweep after scrolling to the very bottom
-                for _ in range(20):
-                    await page.mouse.wheel(0, 2000)
-                    await page.wait_for_timeout(500)
-                raw_cards = await extract_cards(page)
-                for text in raw_cards:
-                    if text not in collected:
-                        collected.append(text)
-                if collected:
+                    else:
+                        if sweep == 1:
+                            state.issue(f"scroll_limit:{region}")
+                if len(state.rows) > start:
                     break
-                print(f"  {range_tab} tab produced 0 cards on attempt {tab_attempt + 1}; retrying")
-                await page.wait_for_timeout(8000)
-            mango_cnt = sum(1 for c in collected if "芒果" in c)
-            print(f"  {range_tab}: {len(collected)} cards (芒果卡 {mango_cnt})")
-            for text in collected:
-                card = parse_card(text)
-                if card:
-                    card["region"] = region
-                    results.append(card)
+                print(f"  {range_tab} tab produced 0 cards on attempt {tab_attempt + 1}")
+            print(f"  {range_tab}: {len(state.rows) - start} cards")
         await browser.close()
-    return results
+    return state.rows
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", default="data/mobile.json")
     parser.add_argument("--min-records", type=int, default=20)
+    parser.add_argument("--soft-limit", type=int, default=480)
     args = parser.parse_args()
 
-    import asyncio
+    async def bounded(state):
+        await asyncio.wait_for(run(state), timeout=state.remaining())
 
-    rows: list[dict[str, Any]] = []
-    for attempt in range(1, 4):
-        rows = asyncio.run(run())
-        if rows:
-            break
-        print(f"  mobile crawl produced 0 rows on attempt {attempt}; retrying with fresh browser")
-    if len(rows) < args.min_records:
-        print(f"FAIL: only {len(rows)} rows (< {args.min_records})", file=sys.stderr)
-        return 2
-
-    out_path = Path(args.output)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(rows, ensure_ascii=False, indent=1), encoding="utf-8")
-    print(f"OK: {len(rows)} rows -> {out_path}")
-    return 0
+    return Collection(SOURCE, args).collect(lambda state: asyncio.run(bounded(state)))
 
 
 if __name__ == "__main__":

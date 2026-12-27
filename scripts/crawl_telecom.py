@@ -12,14 +12,17 @@ Tabs: 北京资费 (default) / 集团资费公示; categories: 套餐/加装包/
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import re
 import sys
 import time
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
+
+if __package__:
+    from .collection_state import Collection, traffic_cell
+else:
+    from collection_state import Collection, traffic_cell
 
 SOURCE = "中国电信"
 SOURCE_SHORT = "电信"
@@ -91,83 +94,56 @@ def parse_card(text: str) -> dict[str, Any] | None:
         return m.group(1).strip() if m else ""
 
     name = grab(r"^([^\n]+)")
-    report_no = grab(r"方案编号：\s*([^\n]+)")
-    plan_type_label = grab(r"资费类型：\s*([^\n]+)")
-    fee_text = grab(r"资费标准：\s*([^\n]+)")
-    use_scope = grab(r"适用范围：\s*([^\n]+)")
-    sale_channel = grab(r"销售渠道：\s*([^\n]+)")
-    online_offline = grab(r"上下线时间：\s*([^\n]+)")
-    valid = grab(r"有效期限：\s*([^\n]+)")
-    stay = grab(r"在网要求：\s*([^\n]+)")
-    breach = grab(r"违约责任：\s*([^\n]+)")
-    other_content = grab(r"其他服务内容：\s*([^\n]+)")
+    report_no = grab(r"方案编号[:：]\s*([^\n]+)")
+    plan_type_label = grab(r"资费类型[:：]\s*([^\n]+)")
+    fee_text = grab(r"资费标准[:：]\s*([^\n]+)")
+    use_scope = grab(r"适用范围[:：]\s*([^\n]+)")
+    sale_channel = grab(r"销售渠道[:：]\s*([^\n]+)")
+    online_offline = grab(r"上下线时间[:：]\s*([^\n]+)")
+    valid = grab(r"有效期限[:：]\s*([^\n]+)")
+    stay = grab(r"在网要求[:：]\s*([^\n]+)")
+    breach = grab(r"违约责任[:：]\s*([^\n]+)")
+    other_content = grab(r"其他服务内容[:：]\s*([^\n]+)")
 
+    dates = re.split(r"\s*(?:至|~|～|—)\s*", online_offline, maxsplit=1)
+    if len(dates) == 1:
+        pair = re.findall(r"\d{4}[-年./]\d{1,2}[-月./]\d{1,2}日?", online_offline)
+        if len(pair) == 2:
+            dates = pair
     fee = None
-    m = re.search(r"(\d+(?:\.\d+)?)\s*元/(月|次|年|1月)", fee_text)
+    m = re.search(r"(\d+(?:\.\d+)?)\s*元\s*[/／]\s*(?:\d+)?(?:月|次|年|个月)", fee_text)
     if m:
         fee = float(m.group(1))
 
-    # service table: 语音/通用流量/定向流量 columns, e.g. "100.00分钟\t50GB\t0MB"
-    traffic = None
-    orient = None
-    voice = None
-    table_match = re.search(r"服务内容\s*(语音|通用流量|定向流量|国内流量).{0,200}?", text, re.S)
-    if table_match:
-        seg = text[table_match.start():]
-        # find the value line (first line after headers containing numbers+units)
-        for line in seg.split("\n")[1:12]:
-            line = line.strip()
-            if not line:
-                continue
-            if "：" in line or "其他" in line or "语音\t" in line or "通用流量" in line or "定向流量" in line:
-                continue
-            if re.match(r"^[\d.]+\s*(GB|MB|TB|T|分钟)", line):
-                cols = re.split(r"[\s\t]+", line)
-                col_idx = 0
-                for col in cols:
-                    num = re.match(r"^([\d.]+)\s*(GB|MB|TB|T|分钟)", col)
-                    if not num:
-                        col_idx += 1
-                        continue
-                    value, unit = num.group(1), num.group(2)
-                    value = float(value)
-                    if unit == "分钟":
-                        voice = value
-                    elif unit == "GB":
-                        if col_idx == 0:
-                            traffic = value
-                        else:
-                            orient = value
-                    elif unit == "MB":
-                        if col_idx == 0:
-                            traffic = round(value / 1024, 2)
-                        else:
-                            orient = round(value / 1024, 2)
-                    elif unit in ("TB", "T"):
-                        # 1T=1024GB（2026-08-12 分类审计实锤：FWA 1T 流量被填成 1.0GB）
-                        if col_idx == 0:
-                            traffic = round(value * 1024, 2)
-                        else:
-                            orient = round(value * 1024, 2)
-                    col_idx += 1
-                break
+    # Match cells by header. Voice can precede traffic, and directional GB must
+    # never be counted towards a general-traffic threshold.
+    traffic = orient = voice = None
+    raw_traffic = ""
+    table = re.search(r"(?<!其他)服务内容\s*([^\n]+)\n\s*([^\n]+)", text)
+    if table:
+        headers = table[1].split()
+        values = re.sub(r"(?<=\d) +(?=[KMGT]B?|分钟)", "", table[2], flags=re.I)
+        cells = values.split("\t") if "\t" in values else values.split()
+        for label, cell in zip(headers, cells):
+            cell = cell.strip()
+            if label in ("通用流量", "国内流量", "国内通用流量"):
+                traffic = traffic_cell(cell)
+                raw_traffic = cell
+            elif label == "定向流量":
+                orient = traffic_cell(cell)
+            elif label in ("语音", "国内通话") and re.fullmatch(r"\d+(\.\d+)?分钟", cell):
+                voice = float(cell[:-2])
 
-    # 详情卡常把流量写在“其他服务内容”一句话中，而不是服务表（FWA 1T/200GB 实锤）。
-    # 只在“流量”语境中提取，避免把费用/有效期里的数字当流量；显式单位覆盖表格推断值。
-    flow_match = re.search(
-        r"(\d+(?:\.\d+)?)\s*(TB|T|GB|MB)(?![0-9A-Za-z])[^，。；\n]{0,25}流量",
-        other_content,
-        re.IGNORECASE,
-    )
-    if flow_match:
-        flow_value = float(flow_match.group(1))
-        flow_unit = flow_match.group(2).upper()
-        if flow_unit in ("TB", "T"):
-            traffic = round(flow_value * 1024, 2)
-        elif flow_unit == "MB":
-            traffic = round(flow_value / 1024, 2)
-        else:
-            traffic = round(flow_value, 2)
+    # FWA cards sometimes have only a narrative service description.
+    if traffic is None:
+        for clause in re.split(r"[，。；\n]", other_content):
+            if "定向" in clause or "专属" in clause or "流量" not in clause:
+                continue
+            match = re.search(r"(\d+(?:\.\d+)?\s*(?:TB?|GB|MB))(?![0-9A-Za-z])[^，。；\n]{0,25}流量", clause, re.I)
+            if match:
+                raw_traffic = match[1]
+                traffic = traffic_cell(raw_traffic)
+                break
 
     if not name:
         return None
@@ -180,6 +156,10 @@ def parse_card(text: str) -> dict[str, Any] | None:
         "atomic_source_names": [SOURCE_SHORT],
         "plan_name": name,
         "report_no": report_no,
+        "raw_traffic_text": raw_traffic,
+        "raw_service_content": other_content,
+        "stay_requirement": stay,
+        "breach_terms": breach,
         "region": "北京",
         "plan_type": "流量包" if "加装" in plan_type_label else "套餐",
         "monthly_fee": fee,
@@ -196,8 +176,9 @@ def parse_card(text: str) -> dict[str, Any] | None:
         "use_scope": use_scope,
         "overage": "",
         "service_content": service_content,
-        "online_date": online_offline,
-        "offline_date": "",
+        "online_date": dates[0] if dates else "",
+        "offline_date": dates[1] if len(dates) > 1 else "",
+        "raw_date_text": online_offline,
         "raw_url": URL,
         "crawled_at": datetime.now(timezone.utc).isoformat(),
     }
@@ -229,7 +210,7 @@ def _proxy_server() -> str | None:
     return None
 
 
-def run(playwright) -> list[dict[str, Any]]:
+def run(playwright, state: Collection) -> list[dict[str, Any]]:
     browser = new_browser(playwright)
     try:
         ctx = browser.new_context(
@@ -245,70 +226,69 @@ def run(playwright) -> list[dict[str, Any]]:
         page_content = None
         for attempt in range(4):
             try:
-                page.goto(URL, wait_until="domcontentloaded", timeout=60000)
+                page.goto(URL, wait_until="domcontentloaded", timeout=state.remaining(60) * 1000)
                 page_content = True
                 break
             except Exception as exc:
-                print(f"  goto attempt {attempt + 1} failed: {type(exc).__name__}: {str(exc)[:120]}")
-                page.wait_for_timeout(8000)
+                print(f"  goto attempt {attempt + 1} failed: {type(exc).__name__}")
+                page.wait_for_timeout(state.remaining(8) * 1000)
         if not page_content:
             raise RuntimeError("telecom page unreachable via proxy after retries")
-        if not wait_for_content(page):
-            raise RuntimeError("telecom ruishu challenge not solved after 150s")
+        if not wait_for_content(page, state.remaining(150)):
+            state.remaining()
+            raise RuntimeError("telecom tariff list unavailable")
 
         def safe_eval(script, arg=None):
-            """Run an evaluate, tolerating transient navigation during challenge."""
             for _ in range(5):
+                state.remaining()
                 try:
-                    if arg is None:
-                        return page.evaluate(script)
-                    return page.evaluate(script, arg)
+                    return page.evaluate(script) if arg is None else page.evaluate(script, arg)
                 except Exception:
-                    page.wait_for_timeout(2000)
+                    page.wait_for_timeout(state.remaining(2) * 1000)
             return None
 
-        results: list[dict[str, Any]] = []
-        seen_cards: set[str] = set()
-
-        for tab, plan_type in CATEGORIES:
-            # click category tab
-            try:
-                safe_eval(
-                    """(label) => {
-                        const els = [...document.querySelectorAll('div,li,span,a')];
-                        const t = els.find(e => (e.innerText||'').trim() === label &&
-                            e.children.length <= 1 && (e.innerText||'').trim().length <= 12);
-                        if (t) t.click();
-                    }""",
-                    tab,
-                )
-                page.wait_for_timeout(6000)
-            except Exception as exc:
-                print(f"  click {tab} failed: {exc}")
-            # scroll to bottom in steps, collecting cards
-            collected: list[str] = []
-            prev_len = 0
-            for _ in range(25):
-                cards = safe_eval(extract_cards.__doc__ and EXTRACT_JS) or []
-                for c in cards:
-                    if c not in collected:
-                        collected.append(c)
-                page.mouse.wheel(0, 2200)
-                page.wait_for_timeout(1200)
-                cur_len = len(collected)
-                if cur_len == prev_len and not cards:
-                    break
-                prev_len = cur_len
-            print(f"  {tab}: {len(collected)} cards")
-            for text in collected:
-                if text in seen_cards:
+        click = """(label) => {
+            const els = [...document.querySelectorAll('div,li,span,a,button')];
+            const t = els.find(e => (e.innerText||'').trim() === label &&
+                e.children.length <= 1 && e.getClientRects().length);
+            if (!t) return false;
+            t.click();
+            return true;
+        }"""
+        tabs = [("北京资费", "北京"), ("集团资费公示", "全国")]
+        for scope, region in sorted(tabs, key=lambda t: state.region_priority(t[1])):
+            if not safe_eval(click, scope):
+                state.issue(f"missing_tab:{region}")
+                continue
+            page.wait_for_timeout(state.remaining(5) * 1000)
+            seen = set()
+            for tab, plan_type in sorted(CATEGORIES, key=lambda c: state.category_priority(region, *c)):
+                if not safe_eval(click, tab):
+                    state.issue(f"missing_category:{region}/{tab}")
                     continue
-                seen_cards.add(text)
-                card = parse_card(text)
-                if card:
-                    card["plan_type"] = plan_type
-                    results.append(card)
-        return results
+                page.wait_for_timeout(state.remaining(6) * 1000)
+                safe_eval("() => window.scrollTo(0, 0)")
+                start = len(state.rows)
+                stable = 0
+                for _ in range(25):
+                    cards = safe_eval(EXTRACT_JS)
+                    if cards is None:
+                        state.issue(f"invalid_dom:{region}/{tab}")
+                        break
+                    before = len(seen)
+                    state.cards(cards, seen, region, parse_card, category=tab, plan_type=plan_type)
+                    bottom = safe_eval("() => window.scrollY + innerHeight >= document.documentElement.scrollHeight - 2")
+                    stable = stable + 1 if bottom and len(seen) == before else 0
+                    if stable >= 3:
+                        break
+                    page.mouse.wheel(0, 2200)
+                    page.wait_for_timeout(state.remaining(1.2) * 1000)
+                else:
+                    state.issue(f"scroll_limit:{region}/{tab}")
+                print(f"  {region}/{tab}: {len(state.rows) - start} cards")
+                if len(state.rows) == start:
+                    state.issue(f"empty_category:{region}/{tab}")
+        return state.rows
     finally:
         browser.close()
 
@@ -317,20 +297,16 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", default="data/telecom.json")
     parser.add_argument("--min-records", type=int, default=20)
+    parser.add_argument("--soft-limit", type=int, default=480)
     args = parser.parse_args()
 
-    from playwright.sync_api import sync_playwright
+    def fetch(state):
+        from playwright.sync_api import sync_playwright
 
-    with sync_playwright() as p:
-        rows = run(p)
-    if len(rows) < args.min_records:
-        print(f"FAIL: only {len(rows)} rows (< {args.min_records})", file=sys.stderr)
-        return 2
-    out_path = Path(args.output)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(rows, ensure_ascii=False, indent=1), encoding="utf-8")
-    print(f"OK: {len(rows)} rows -> {out_path}")
-    return 0
+        with sync_playwright() as p:
+            run(p, state)
+
+    return Collection(SOURCE, args).collect(fetch)
 
 
 if __name__ == "__main__":

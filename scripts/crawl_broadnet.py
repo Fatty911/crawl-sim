@@ -13,15 +13,18 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import sys
 import time
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 
 import requests
+
+if __package__:
+    from .collection_state import Collection
+else:
+    from collection_state import Collection
 
 BASE = "https://m.10099.com.cn/contact-web/api/goods"
 SOURCE = "中国广电"
@@ -42,11 +45,12 @@ def session() -> requests.Session:
     return s
 
 
-def post(s: requests.Session, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+def post(s: requests.Session, path: str, payload: dict[str, Any], state: Collection) -> dict[str, Any]:
     payload = {**payload, "timestamp": int(time.time() * 1000)}
     for attempt in range(4):
         try:
-            resp = s.post(f"{BASE}/{path}", json=payload, timeout=30)
+            resp = s.post(f"{BASE}/{path}", json=payload, timeout=state.remaining(30))
+            resp.raise_for_status()
             data = resp.json()
             if data.get("status") == "000000":
                 return data
@@ -56,15 +60,15 @@ def post(s: requests.Session, path: str, payload: dict[str, Any]) -> dict[str, A
         except (requests.RequestException, ValueError, RuntimeError) as exc:
             if attempt == 3:
                 raise
-            print(f"  retry {attempt + 1} after {type(exc).__name__}: {exc}")
-            time.sleep(3 * (attempt + 1))
+            print(f"  retry {attempt + 1} after {type(exc).__name__}")
+            state.pause(3 * (attempt + 1))
     raise RuntimeError("unreachable")
 
 
-def fetch_all(s: requests.Session, area_code: str, region_label: str) -> list[dict[str, Any]]:
+def fetch_all(s: requests.Session, area_code: str, region_label: str, state: Collection, delay: float) -> None:
     """Fetch all plans for one area (ZZZZ=全国, BJ00=北京)."""
     # category tree
-    tree = post(s, "queryTariffCondition", {"channelId": CHANNEL_ID, "applicableArea": area_code})
+    tree = post(s, "queryTariffCondition", {"channelId": CHANNEL_ID, "applicableArea": area_code}, state)
     categories: list[tuple[str, str, str]] = []
     for top in tree.get("data", []):
         type1 = top.get("typeCode", "")
@@ -76,11 +80,14 @@ def fetch_all(s: requests.Session, area_code: str, region_label: str) -> list[di
             if not second.get("childTariffTypes"):
                 categories.append((type1, type2, ""))
     if not categories:
+        state.issue(f"missing_categories:{region_label}")
         categories = [("GZ", "GZ_TC", "")]
     print(f"  {region_label}: {len(categories)} categories")
 
-    rows: list[dict[str, Any]] = []
-    seen_ids: set[str] = set()
+    seen = set()
+    categories.sort(key=lambda parts: state.category_priority(
+        region_label, "/".join(parts), "套餐" if "TC" in parts[1] else "流量包"))
+    start = len(state.rows)
     for type1, type2, type3 in categories:
         data = post(
             s,
@@ -96,19 +103,28 @@ def fetch_all(s: requests.Session, area_code: str, region_label: str) -> list[di
                 "maxPrice": "",
                 "applicableArea": area_code,
                 "productLikeCond": "",
-            },
+            }, state,
         )
-        for record in data.get("data", []):
-            if not isinstance(record, dict):
+        category = "/".join((type1, type2, type3))
+        records = data.get("data")
+        if not isinstance(records, list):
+            state.issue(f"invalid_response:{region_label}/{category}")
+            continue
+        for record in records:
+            if not isinstance(record, dict) or not record.get("productName"):
+                state.issue(f"invalid_record:{region_label}/{category}")
                 continue
-            rid = str(record.get("id") or "")
-            if rid in seen_ids:
+            # Missing IDs and price variants must not collapse into a single offer.
+            key = json.dumps(record, sort_keys=True, ensure_ascii=False)
+            if key in seen:
                 continue
-            seen_ids.add(rid)
-            rows.append((record, region_label))
-        print(f"  {region_label} {type1}/{type2}/{type3}: +{len(data.get('data', []))} (unique {len(rows)})")
-        time.sleep(0.5)
-    return rows
+            seen.add(key)
+            row = normalize(record, region_label)
+            row["source_category"] = category
+            state.rows.append(row)
+        state.checkpoint()
+        print(f"  {region_label} {category}: +{len(records)} (unique {len(state.rows) - start})")
+        state.pause(delay)
 
 
 def _yearly_tier_price(name: str) -> float | None:
@@ -127,18 +143,13 @@ def _yearly_tier_price(name: str) -> float | None:
 def normalize(raw: dict[str, Any], region: str) -> dict[str, Any]:
     name = str(raw.get("productName") or "").strip()
     fee = _num(raw.get("productPrice"))  # unit: 分
-    fee_unit = str(raw.get("productPriceUnit") or "月").strip()
-    # productPrice is in cents; convert to yuan. Yearly products become monthly average.
-    fee_yuan = None
-    if fee is not None:
-        if fee_unit == "年":
-            tier = _yearly_tier_price(name)
-            if tier is not None:
-                fee_yuan = round(tier / 12, 2)
-            else:
-                fee_yuan = round(fee / 100 / 12, 2)
-        else:
-            fee_yuan = round(fee / 100, 2)
+    fee_unit = str(raw.get("productPriceUnit") or "").strip()
+    # Preserve the API price and the actual charge separately from the monthly average.
+    tier = _yearly_tier_price(name) if fee_unit == "年" else None
+    api_price = round(fee / 100, 2) if fee is not None else None
+    charge = tier if tier is not None else api_price
+    months = {"年": 12, "半年": 6, "季": 3, "月": 1}.get(fee_unit)
+    fee_yuan = round(charge / months, 2) if charge is not None and months else None
     traffic = _num(raw.get("domesticTraffic"))
     orient = _num(raw.get("orientTraffic"))
     voice = _num(raw.get("domesticCall"))
@@ -151,13 +162,22 @@ def normalize(raw: dict[str, Any], region: str) -> dict[str, Any]:
     overage = str(raw.get("tariffAttr") or "").strip()
     return {
         "source": SOURCE,
+        "source_product_id": str(raw["id"]).strip() if raw.get("id") is not None else "",
         "atomic_source_names": [SOURCE_SHORT],
         "plan_name": name,
         "report_no": str(raw.get("filingNumber") or "").strip(),
         "region": region,
         "plan_type": "套餐" if "TC" in str(raw.get("parentTypeCode") or "") else "流量包",
         "monthly_fee": fee_yuan,
-        "fee_text": f"{fee_yuan}元/{fee_unit}" if fee_yuan is not None else "",
+        "fee_text": f"{charge:g}元/{fee_unit or '未知'}" if charge is not None else "",
+        "source_fee": api_price,
+        "source_fee_unit": fee_unit,
+        "charged_fee": charge,
+        "fee_evidence": (
+            f"名称年付档位 {tier:g} 元，接口 {api_price:g} 元/年"
+            if tier is not None and api_price is not None else
+            "名称年付档位" if tier is not None else "广电接口"
+        ),
         "general_traffic_gb": traffic,
         "orient_traffic_gb": orient,
         "voice_minutes": voice,
@@ -214,27 +234,19 @@ def main() -> int:
     parser.add_argument("--output", default="data/broadnet.json")
     parser.add_argument("--min-records", type=int, default=20)
     parser.add_argument("--delay", type=float, default=0.5)
+    parser.add_argument("--soft-limit", type=int, default=480)
     args = parser.parse_args()
 
-    out_path = Path(args.output)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+    def fetch(state):
+        areas = [("ZZZZ", "全国"), ("BJ00", "北京")]
+        with session() as s:
+            for code, region in sorted(areas, key=lambda area: state.region_priority(area[1])):
+                try:
+                    fetch_all(s, code, region, state, args.delay)
+                except (requests.RequestException, ValueError, RuntimeError) as exc:
+                    state.issue(f"{region}:{type(exc).__name__}")
 
-    s = session()
-    rows: list[dict[str, Any]] = []
-    for area_code, region_label in (("ZZZZ", "全国"), ("BJ00", "北京")):
-        for raw, region in fetch_all(s, area_code, region_label):
-            record = normalize(raw, region)
-            rows.append(record)
-            if args.delay > 0:
-                time.sleep(args.delay)
-
-    if len(rows) < args.min_records:
-        print(f"FAIL: only {len(rows)} rows (< {args.min_records})", file=sys.stderr)
-        return 2
-
-    out_path.write_text(json.dumps(rows, ensure_ascii=False, indent=1), encoding="utf-8")
-    print(f"OK: {len(rows)} rows -> {out_path}")
-    return 0
+    return Collection(SOURCE, args).collect(fetch)
 
 
 if __name__ == "__main__":

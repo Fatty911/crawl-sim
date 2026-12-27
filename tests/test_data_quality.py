@@ -603,13 +603,17 @@ class TestFeeNormalization:
         assert out["original_fee"] is None
 
     def test_monthly_return_not_total(self):
-        """预存2136元月返89元-24月 → monthly_fee=89, original=2136"""
+        """月返89元是返款，缺少实际月租的证据。"""
         out = classify(self.base(
             plan_name="存量219档全家享500M合约-预存2136元月返89元-24月",
             monthly_fee=2136.0,
             valid_period="24个月",
         ))
-        assert out["monthly_fee"] == 89.0
+        assert out["monthly_fee"] is None
+        assert out["monthly_return"] == 89.0
+        assert out["prepaid_fee"] == 2136.0
+        assert out["contract_months"] == 24
+        assert out["recommendation_eligible"] is False
         assert out["original_fee"] == 2136.0
         assert out["fee_type"] == "prepaid_monthly_return"
 

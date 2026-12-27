@@ -37,6 +37,12 @@ def collect_assets(site, repo):
     manifest_path = site_file(site, 'data/manifest.json')
     manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
     files = manifest.get('files')
+    if manifest.get("schemaVersion") == 2 and repo.endswith("/crawl-sim"):
+        if __package__:
+            from .prepare_cnb_pages import checked_assets
+        else:
+            from prepare_cnb_pages import checked_assets
+        checked_assets(site, manifest)
     if not isinstance(files, dict) or not files:
         raise ValueError('manifest.files must identify the verified payload')
     for key, value in files.items():
