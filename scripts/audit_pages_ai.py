@@ -10,7 +10,7 @@
      - 乱码（�/锟斤拷/GBK 残留）
      - 月租准确性（总价未折算残留 >1000、折算值一致性）
      - 宽带列结构（9 列、带宽格式、接入方式值域、计费周期完整性）
-     - 重复条目（同 source+report_no）
+     - 重复档位和逐页身份核验（variant_id）
      - 名称/备注可读性（超长、空备注比例）
      - 抽样 20 条：页面显示 vs 数据文件逐字段比对
   4. 输出 audit JSON 报告 + AI 审查 prompt（供 opencode CLI 审查）
@@ -25,18 +25,23 @@ import argparse
 import json
 import random
 import re
-import sys
-import time
+from collections import Counter
+from datetime import datetime
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
 
-# 注意：sim.jiucai.eu.org 当前仅 HTTP 可访问（HTTPS 证书对自定义域名无效——
-# 2026-08-11 实测 ERR_CERT_COMMON_NAME_INVALID，与 verify_pages_ui.py 保持一致用 http）。
-# 站点启用有效证书前不得改 https。
-BASE = "http://sim.jiucai.eu.org"
+if __package__:
+    from .catalog import BEIJING, sale_status
+    from .merge_data import classify
+else:
+    from catalog import BEIJING, sale_status
+    from merge_data import classify
+
+BASE = "https://sim.jiucai.eu.org"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
-BAD_CELL = re.compile(r"NaN|undefined|null|[oO]bject\s*Object|Infinity|-\d+(?:\.\d+)?$")
+BAD_CELL = re.compile(r"NaN|undefined|null|[oO]bject\s*Object|Infinity|^-\d+(?:\.\d+)?$")
 GARBAGE = re.compile(r"[\ufffd]|锟斤拷|â€|Ã[\x80-\xbf]")
 
 
@@ -48,23 +53,205 @@ def fetch_json(url: str, timeout: int = 30):
         return json.loads(resp.read().decode("utf-8"))
 
 
-def render_rows(page, view: str) -> list[list[str]]:
-    """切到指定视图并 dump 每行 td 文本。"""
+COMMON = ("source", "plan_name", "region")
+TRAFFIC = COMMON + ("plan_type", "monthly_fee", "monthly_general_gb", "orient_traffic_gb",
+                    "voice_minutes", "cny_per_gb", "detail")
+BROADBAND = COMMON + ("monthly_fee", "billing_period", "monthly_general_gb", "broadband_mbps",
+                      "access_method", "detail")
+METHODS = {"光纤", "FTTR", "同轴", "无线", "ADSL", "无线(FWA)", "同轴(HFC)"}
+
+
+def render_rows(page, view: str, limit: int) -> list[dict]:
+    """Read the actual DOM until Next is disabled. Reject stalled or skipped pages."""
+    page.locator("#btn-" + view).click()
     if view != "default":
-        page.evaluate(
-            """(label) => {
-                const b = [...document.querySelectorAll('.view-toggle button')]
-                          .find(x => x.innerText.trim() === label);
-                if (b) b.click();
-            }""",
-            view,
-        )
-        page.wait_for_timeout(4000)
-    rows = page.evaluate(
-        """() => [...document.querySelectorAll('#tbody tr')].map(tr =>
-            [...tr.querySelectorAll('td')].map(td => td.innerText.trim()))"""
-    )
-    return rows
+        page.locator("#clear-all").click()
+    count = int(page.locator("#count").get_attribute("data-total"))
+    rows = []
+    seen = set()
+    for _ in range(limit + 1):
+        batch = page.locator("#tbody tr").evaluate_all("""trs => trs.map(tr => ({
+            id: tr.dataset.variant,
+            badges: [...tr.querySelectorAll(".plan_name .badge")].map(el => el.innerText.trim()),
+            cells: [...tr.cells].map(cell => [cell.className,
+                (cell.className === "plan_name" ? (cell.querySelector("b")?.innerText || "")
+                : cell.innerText).trim().replace(/\\s+/g, " ")])
+        }))""")
+        for row in batch:
+            if not row.get("id") or row["id"] in seen:
+                raise ValueError(f"{view} 页面缺少档位 ID 或翻页后出现重复档位")
+            seen.add(row["id"])
+        rows.extend(batch)
+        if page.locator("#next").is_disabled():
+            if count != len(rows):
+                raise ValueError(f"{view} 页面标示 {count} 条，逐页合计 {len(rows)} 条")
+            return rows
+        if not batch or len(rows) > limit:
+            break
+        page.locator("#next").click()
+    raise ValueError(f"{view} 分页超过数据上限或页面未前进")
+
+
+def number_text(value):
+    """Match the browser's Number.toFixed(2) and its sub-cent indicator."""
+    if value is None:
+        return "—"
+    if 0 < value < 0.01:
+        return "<0.01"
+    fixed = Decimal.from_float(float(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return format(fixed, "f").rstrip("0").rstrip(".")
+
+
+def expected_cells(row, broadband):
+    cells = {k: " ".join(str(row.get(k) or "—").split()) for k in COMMON}
+    fee = row.get("monthly_fee")
+    period = row.get("billing_period") or ("未知" if fee is None else "月付")
+    cells["monthly_fee"] = number_text(fee)
+    if fee is None and row.get("original_fee") is not None:
+        cells["monthly_fee"] = f"{row['original_fee']:.15g}元 · {period}"
+    cells["monthly_general_gb"] = number_text(row.get("monthly_general_gb"))
+    if broadband:
+        options = row.get("access_options") or []
+        option = options[0] if options else row
+        cells["billing_period"] = period
+        cells["broadband_mbps"] = number_text(option.get("broadband_mbps"))
+        if option.get("upload_mbps") is not None:
+            cells["broadband_mbps"] += f" 上行 {option['upload_mbps']:.15g}"
+        cells["access_method"] = option.get("access_method") or "—"
+        if len(options) > 1:
+            cells["access_method"] += f" 含 {len(options)} 种方式"
+    else:
+        cells["plan_type"] = row.get("plan_type") or "—"
+        for key in ("orient_traffic_gb", "voice_minutes", "cny_per_gb"):
+            cells[key] = number_text(row.get(key))
+    return cells
+
+
+def conversion_ok(row):
+    if row.get("fee_type") != "total_period":
+        return True
+    months = row.get("period_months")
+    if not months or months <= 0 or not row.get("billing_period") or row.get("monthly_fee") is None:
+        return False
+    original = row.get("original_fee")
+    if original is None:
+        # v1 广电归档可能只留下折算后的月均，不能倒推原价再校验自身。
+        return row.get("source") == "中国广电" and "旧广电快照" in str(row.get("fee_evidence"))
+    has_unit = re.search(r"元\s*[/／]", str(row.get("fee_text") or ""))
+    precision = 2 if has_unit or "旧广电快照" in str(row.get("fee_evidence")) else 1
+    return row["monthly_fee"] == round(original / months, precision)
+
+
+def audit_views(report, filtered, views, today, sample_size, seed):
+    checks = report["checks"]
+
+    def issue(check, msg, details=(), severity="error"):
+        report["issues"].append({"severity": severity, "check": check, "msg": msg, "detail": list(details)[:12]})
+
+    if not filtered:
+        issue("data", "公开资费为空")
+    manifest = report.get("manifest", {})
+    if manifest and (manifest.get("rowCount") != len(filtered)
+                     or manifest.get("shownCount") != sum(bool(r.get("default_show")) for r in filtered)):
+        issue("data", "清单与发布快照条数不一致")
+    expected = {"all": filtered, "broadband": [r for r in filtered if r.get("is_broadband")],
+                "default": [r for r in filtered if not r.get("stale") and not r.get("conflicts")
+                            and sale_status(r, today) == "在售" and classify(r)["default_show"]]}
+    checks["expected_rows"] = {view: len(rows) for view, rows in expected.items()}
+    report["render_counts"] = {view: len(rows) for view, rows in views.items()}
+    variants = Counter(r["variant_id"] for r in filtered)
+    duplicate = [key for key, n in variants.items() if n > 1]
+    checks["duplicate_variants"] = len(duplicate)
+    if duplicate or not all(variants):
+        issue("data", "档位 ID 缺失或重复", duplicate)
+    lookup = {r["variant_id"]: r for r in filtered}
+    anomalies, bad_bw, bad_access, no_period = [], [], set(), []
+    missing_bw = 0
+    checks["broadband_cols"] = len(views["broadband"][0]["cells"]) if views["broadband"] else 0
+    mismatches = {}
+    rendered = {}
+    for view, rows in views.items():
+        bb = view == "broadband"
+        wanted = Counter(r["variant_id"] for r in expected[view])
+        actual = Counter(r["id"] for r in rows)
+        if view == "all":
+            checks["all_view_matches_data"] = wanted == actual
+        if wanted != actual:
+            issue("render", f"{view} 档位不符，缺少 {sum((wanted-actual).values())}，多出 {sum((actual-wanted).values())}",
+                  list(wanted-actual)[:6] + list(actual-wanted)[:6])
+        bad_columns = []
+        rendered[view] = {}
+        mismatches[view] = {}
+        for item in rows:
+            key = item["id"]
+            if tuple(k for k, _ in item["cells"]) != (BROADBAND if bb else TRAFFIC):
+                bad_columns.append(key)
+            cells = dict(item["cells"])
+            rendered[view][key] = cells
+            for field, text in item["cells"]:
+                if BAD_CELL.search(text) or GARBAGE.search(text):
+                    anomalies.append(f"{view}/{key}/{field}={text[:40]!r}")
+            if bb:
+                bw = cells.get("broadband_mbps", "")
+                if bw.startswith("—"):
+                    missing_bw += 1
+                if not re.fullmatch(r"(?:—|\d+(?:\.\d+)?)(?: 上行 \d+(?:\.\d+)?)?", bw):
+                    bad_bw.append(key)
+                access = re.sub(r" 含 \d+ 种方式$", "", cells.get("access_method", ""))
+                if access != "—" and access not in METHODS:
+                    bad_access.add(access)
+                if cells.get("billing_period") in ("—", "-", None, ""):
+                    no_period.append(key)
+            if key not in lookup:
+                continue
+            record = lookup[key]
+            wrong = [k for k, value in expected_cells(record, bb).items() if cells.get(k) != value]
+            status = sale_status(record, today)
+            statuses = [b for b in item["badges"] if b in ("未上线", "已下线", "日期待核")]
+            if statuses != ([] if status == "在售" else [status]):
+                wrong.append("sale_status")
+            if wrong:
+                mismatches[view][key] = wrong
+        checks[view + "_bad_col_rows"] = len(bad_columns)
+        if bad_columns:
+            issue("render", f"{view} 列数或顺序异常 {len(bad_columns)} 条", bad_columns)
+        if mismatches[view]:
+            issue("accuracy", f"{view} 字段不一致 {len(mismatches[view])} 条", mismatches[view].items())
+    checks.update(cell_anomaly_count=len(anomalies), bb_bw_none=missing_bw, bb_bw_format_bad=len(bad_bw),
+                  bb_access_values=sorted(bad_access)[:10])
+    if anomalies:
+        issue("render", f"单元格异常 {len(anomalies)} 处", anomalies)
+    if bad_bw or bad_access or no_period:
+        issue("render", "宽带速率、接入方式或计费周期异常", bad_bw + sorted(bad_access) + no_period, "warning")
+    over1000 = [r["variant_id"] for r in filtered if (r.get("monthly_fee") or 0) > 1000]
+    if over1000:
+        issue("data", f"月租超过 1000 元，疑似未折算 {len(over1000)} 条", over1000)
+    conv_bad = [r["variant_id"] for r in filtered if not conversion_ok(r)]
+    checks["conversion_mismatch"] = len(conv_bad)
+    if conv_bad:
+        issue("data", f"折算值不一致 {len(conv_bad)} 条", conv_bad)
+    long_names = [r["plan_name"] for r in filtered if len(r["plan_name"]) > 60]
+    checks["long_names"] = len(long_names)
+    if long_names:
+        issue("readability", f"名称超 60 字 {len(long_names)} 条", long_names[:3], "info")
+    empty = sum(not any(r.get(k) for k in ("service_content", "broadband", "contract_desc")) for r in filtered)
+    checks["empty_note_ratio"] = round(empty / max(len(filtered), 1), 3)
+    if checks["empty_note_ratio"] > 0.3:
+        issue("readability", f"备注为空比例 {checks['empty_note_ratio']:.0%} 过高", severity="warning")
+
+    rng = random.Random(seed)
+    sample = rng.sample(filtered, min(sample_size, len(filtered)))
+    for r in sample:
+        key = r["variant_id"]
+        report["samples"].append({"variant_id": key, "plan_name": r["plan_name"], "data_fee": r.get("monthly_fee"),
+                                  "render_fee": rendered["all"].get(key, {}).get("monthly_fee"),
+                                  "matched": key in rendered["all"], "ambiguous": variants[key] > 1})
+    report["sample_hit"] = sum(s["matched"] for s in report["samples"])
+    bb_sample = rng.sample(expected["broadband"], min(sample_size, len(expected["broadband"])))
+    checks.update(sample_missing=len(sample)-report["sample_hit"], sample_ambiguous=len(duplicate),
+                  sample_mismatch=sum(r["variant_id"] in mismatches["all"] for r in sample),
+                  bb_sample_count=len(bb_sample),
+                  bb_sample_mismatch=sum(r["variant_id"] in mismatches["broadband"] for r in bb_sample))
 
 
 def main() -> int:
@@ -72,6 +259,7 @@ def main() -> int:
     parser.add_argument("--output", default="pages-audit-report.json")
     parser.add_argument("--prompt", default="pages-audit-prompt.md")
     parser.add_argument("--base", default=BASE)
+    parser.add_argument("--browser-bin")
     parser.add_argument("--sample", type=int, default=20)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
@@ -100,257 +288,17 @@ def main() -> int:
         return _finish(report, args)
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True, args=["--no-sandbox"])
+        browser = p.chromium.launch(headless=True, executable_path=args.browser_bin)
         ctx = browser.new_context(user_agent=UA, viewport={"width": 1440, "height": 900}, locale="zh-CN")
         page = ctx.new_page()
         try:
             page.goto(args.base + "/", wait_until="domcontentloaded", timeout=60000)
-            page.wait_for_timeout(12000)
-            # wait for rows
-            for _ in range(20):
-                cnt = page.evaluate("() => document.querySelectorAll('#tbody tr').length")
-                if cnt > 0:
-                    break
-                page.wait_for_timeout(2000)
+            page.locator("#catalogue").wait_for(state="visible")
             report["page_title"] = page.title()
-            tabs = page.evaluate("""() => [...document.querySelectorAll('.view-toggle button')].map(b => b.innerText.trim())""")
-            report["tabs"] = tabs
-
-            default_rows = render_rows(page, "default")
-            bb_rows = render_rows(page, "宽带套餐")
-            all_rows = render_rows(page, "全部资费")
-            report["render_counts"] = {
-                "default": len(default_rows),
-                "broadband": len(bb_rows),
-                "all": len(all_rows),
-            }
-            report["checks"]["all_view_matches_data"] = len(all_rows) == len(filtered)
-            if len(all_rows) != len(filtered):
-                report["issues"].append({"severity": "error", "check": "render", "msg": f"全部视图渲染 {len(all_rows)} 行 ≠ 数据 {len(filtered)} 行（缺行/多行）"})
-            # 各视图行数 vs 数据层期望（默认推荐=default_show 行、宽带=is_broadband 行）
-            expect_default = sum(1 for r in filtered if r.get("default_show"))
-            expect_bb = sum(1 for r in filtered if r.get("is_broadband"))
-            report["checks"]["expected_rows"] = {"default": expect_default, "broadband": expect_bb}
-            if len(default_rows) != expect_default:
-                report["issues"].append({"severity": "warning", "check": "render", "msg": f"默认推荐视图渲染 {len(default_rows)} 行 ≠ 数据 {expect_default} 行"})
-            if len(bb_rows) != expect_bb:
-                report["issues"].append({"severity": "warning", "check": "render", "msg": f"宽带视图渲染 {len(bb_rows)} 行 ≠ 数据 {expect_bb} 行"})
-
-            # ── cell anomaly scan ──────────────────────────────────
-            anomaly: list[str] = []
-            for view, rows in (("default", default_rows), ("broadband", bb_rows), ("all", all_rows)):
-                for i, row in enumerate(rows):
-                    for j, cell in enumerate(row):
-                        if BAD_CELL.search(cell) or GARBAGE.search(cell):
-                            anomaly.append(f"{view}[{i}][{j}]={cell[:40]!r}")
-            report["checks"]["cell_anomaly_count"] = len(anomaly)
-            if anomaly:
-                report["issues"].append({"severity": "error", "check": "render", "msg": f"单元格异常 {len(anomaly)} 处", "detail": anomaly[:20]})
-
-            # ── broadband structure ────────────────────────────────
-            # 宽带视图 td 顺序：0 source / 1 plan_name / 2 region / 3 monthly_fee /
-            # 4 billing_period / 5 general_traffic / 6 broadband_mbps / 7 access / 8 note
-            bb_cols = len(bb_rows[0]) if bb_rows else 0
-            report["checks"]["broadband_cols"] = bb_cols
-            if bb_cols != 9:
-                report["issues"].append({"severity": "error", "check": "render", "msg": f"宽带视图列数 {bb_cols} ≠ 9"})
-            # 逐行校验列数（首行列数正常但后续行异常会漏检）
-            bad_col_rows = [i for i, row in enumerate(bb_rows) if len(row) != bb_cols]
-            report["checks"]["broadband_bad_col_rows"] = len(bad_col_rows)
-            if bad_col_rows:
-                report["issues"].append({"severity": "warning", "check": "render", "msg": f"宽带视图 {len(bad_col_rows)} 行列数异常", "detail": bad_col_rows[:10]})
-            bb_bw_bad = 0
-            bb_bw_none = 0
-            bb_access_bad: set[str] = set()
-            bb_no_period: list[str] = []
-            for row in bb_rows:
-                if len(row) < 8:
-                    continue
-                bw = row[6]
-                if bw == "-":
-                    bb_bw_none += 1
-                elif not re.fullmatch(r"\d+[MG]", bw):
-                    bb_bw_bad += 1
-                access = row[7]
-                if access != "-" and access not in ("光纤", "FTTR", "同轴", "无线", "ADSL", "无线(FWA)", "同轴(HFC)"):
-                    bb_access_bad.add(access)
-                # 计费周期列 (col 4)：total_period 数据应有周期；扫描所有行周期为 - 的宽带行
-                if row[4] == "-":
-                    bb_no_period.append(row[1].splitlines()[0][:30])
-            report["checks"]["bb_bw_none"] = bb_bw_none
-            report["checks"]["bb_bw_format_bad"] = bb_bw_bad
-            report["checks"]["bb_access_values"] = sorted(bb_access_bad)[:10]
-            if bb_bw_bad:
-                report["issues"].append({"severity": "warning", "check": "render", "msg": f"带宽格式异常 {bb_bw_bad} 处"})
-            if bb_access_bad:
-                report["issues"].append({"severity": "info", "check": "render", "msg": f"接入方式非标准值: {sorted(bb_access_bad)[:8]}"})
-            if bb_no_period:
-                report["issues"].append({"severity": "info", "check": "data", "msg": f"宽带行计费周期显示 - 共 {len(bb_no_period)} 条（样本: {bb_no_period[:3]}）"})
-
-            # ── fee accuracy scan（渲染 vs 数据）───────────────────
-            over1000 = [r for r in filtered if (r.get("monthly_fee") or 0) > 1000]
-            if over1000:
-                report["issues"].append({"severity": "error", "check": "data", "msg": f"filtered 含月租>1000 共 {len(over1000)} 条（总价未折算残留）", "detail": [r.get("plan_name", "")[:40] for r in over1000[:5]]})
-            # 折算套餐：校验 monthly_fee == round(original_fee / period_months)
-            conv_bad: list[str] = []
-            for r in filtered:
-                if r.get("fee_type") == "total_period" and r.get("original_fee") and r.get("billing_period"):
-                    bp = str(r["billing_period"])
-                    m = re.search(r"(\d+)\s*个?月", bp)
-                    if not m:
-                        m = re.search(r"([1-5])\s*年", bp)
-                        months = int(m.group(1)) * 12 if m else None
-                    else:
-                        months = int(m.group(1))
-                    if months:
-                        expect = round(r["original_fee"] / months, 1)
-                        if r.get("monthly_fee") != expect:
-                            conv_bad.append(f"{r.get('plan_name','')[:30]} fee={r.get('monthly_fee')} expect={expect}")
-            report["checks"]["conversion_mismatch"] = len(conv_bad)
-            if conv_bad:
-                report["issues"].append({"severity": "error", "check": "data", "msg": f"折算值不一致 {len(conv_bad)} 条", "detail": conv_bad[:5]})
-
-            # ── duplicates ─────────────────────────────────────────
-            seen: dict[tuple, int] = {}
-            dup: list[str] = []
-            for r in filtered:
-                key = (r.get("source"), r.get("report_no"))
-                if key[1]:
-                    seen[key] = seen.get(key, 0) + 1
-            for (src, no), n in seen.items():
-                if n > 1:
-                    dup.append(f"{src}/{no} x{n}")
-            report["checks"]["duplicate_report_no"] = len(dup)
-            if dup:
-                report["issues"].append({"severity": "warning", "check": "data", "msg": f"同 source+report_no 重复 {len(dup)} 组", "detail": dup[:8]})
-
-            # ── readability ────────────────────────────────────────
-            long_names = [r.get("plan_name", "") for r in filtered if len(str(r.get("plan_name", ""))) > 60]
-            report["checks"]["long_names"] = len(long_names)
-            if long_names:
-                report["issues"].append({"severity": "info", "check": "readability", "msg": f"名称超 60 字 {len(long_names)} 条", "detail": long_names[:3]})
-            no_note = [r for r in filtered if not str(r.get("service_content") or "") and not r.get("broadband") and not r.get("contract_desc")]
-            report["checks"]["empty_note_ratio"] = round(len(no_note) / max(len(filtered), 1), 3)
-            if report["checks"]["empty_note_ratio"] > 0.3:
-                report["issues"].append({"severity": "warning", "check": "readability", "msg": f"备注为空比例 {report['checks']['empty_note_ratio']:.0%} 过高"})
-
-            # ── sample consistency（渲染 vs 数据）──────────────────
-            def num_eq(a, b) -> bool:
-                """数值比较，容忍单位后缀（渲染流量 '35G' vs 数据 35.0）"""
-                def to_num(v):
-                    if v is None:
-                        return None
-                    s = str(v).strip().rstrip("GgMm元").strip()
-                    try:
-                        return float(s)
-                    except ValueError:
-                        return None
-                x, y = to_num(a), to_num(b)
-                if x is None and y is None:
-                    return True
-                if x is None or y is None:
-                    return False
-                return abs(x - y) < 0.05
-
-            rng = random.Random(args.seed)
-            pool = [r for r in filtered if r.get("plan_name")]
-            sample = rng.sample(pool, min(args.sample, len(pool)))
-            # 全部资费视图（流量结构）td 顺序：0 source / 1 plan_name / 2 region /
-            # 3 plan_type / 4 monthly_fee / 5 traffic / 6 orient / 7 voice / 8 note
-            # plan_name td 的 innerText 第一行即套餐名（下方是标签行），用它做 key
-            all_by_name: dict[str, list[str]] = {}
-            name_dup: set[str] = set()
-            for row in all_rows:
-                if len(row) >= 6:
-                    key = row[1].splitlines()[0].strip()
-                    if key in all_by_name:
-                        name_dup.add(key)  # 同名多行（不同 report_no/折扣档）——比对会歧义
-                    all_by_name.setdefault(key, row)
-            mismatches: list[str] = []
-            missing: list[str] = []
-            for r in sample:
-                name = str(r.get("plan_name", "")).strip()
-                rendered = all_by_name.get(name)
-                if rendered and name not in name_dup:
-                    # 核心展示字段比对（流量视图列序）：0=source 2=region 3=plan_type
-                    # 4=fee 5=traffic（orient/voice/note 前端有格式拼接，不比）
-                    src_ok = str(r.get("source") or "") == (rendered[0] if len(rendered) > 0 else "")
-                    fee_ok = num_eq(r.get("monthly_fee"), rendered[4]) if len(rendered) > 4 else False
-                    region_ok = str(r.get("region") or "") == (rendered[2] if len(rendered) > 2 else "")
-                    traffic_ok = num_eq(r.get("general_traffic_gb"), rendered[5]) if len(rendered) > 5 else False
-                    ptype_ok = str(r.get("plan_type") or "") == (rendered[3] if len(rendered) > 3 else "")
-                    bad = []
-                    if not src_ok:
-                        bad.append(f"source data={r.get('source')} render={rendered[0] if len(rendered)>0 else '?'}")
-                    if not fee_ok:
-                        bad.append(f"fee data={r.get('monthly_fee')} render={rendered[4] if len(rendered)>4 else '?'}")
-                    if not region_ok:
-                        bad.append(f"region data={r.get('region')} render={rendered[2] if len(rendered)>2 else '?'}")
-                    if not traffic_ok:
-                        bad.append(f"traffic data={r.get('general_traffic_gb')} render={rendered[5] if len(rendered)>5 else '?'}")
-                    if not ptype_ok:
-                        bad.append(f"ptype data={r.get('plan_type')} render={rendered[3] if len(rendered)>3 else '?'}")
-                    if bad:
-                        mismatches.append(f"{name[:24]}: {'; '.join(bad)}")
-                elif not rendered and name not in name_dup:
-                    missing.append(name[:40])
-                report["samples"].append({
-                    "plan_name": name,
-                    "data_fee": r.get("monthly_fee"),
-                    "render_fee": rendered[4] if rendered and len(rendered) > 4 else None,
-                    "matched": bool(rendered),
-                    "ambiguous": name in name_dup,
-                })
-            report["checks"]["sample_ambiguous"] = len(name_dup)
-            report["checks"]["sample_mismatch"] = len(mismatches)
-            report["checks"]["sample_missing"] = len(missing)
-            if mismatches:
-                report["issues"].append({"severity": "warning", "check": "accuracy", "msg": f"抽样 {len(sample)} 条中 {len(mismatches)} 条字段渲染不一致", "detail": mismatches[:5]})
-            if missing:
-                report["issues"].append({"severity": "warning", "check": "accuracy", "msg": f"抽样 {len(sample)} 条中 {len(missing)} 条未在页面找到（疑似缺行）", "detail": missing[:5]})
-
-            # ── broadband-specific sample（带宽/接入方式/计费周期）────
-            def bw_eq(data_mbps, render) -> bool:
-                if data_mbps is None:
-                    return render in ("-", None)
-                if render is None or render == "-":
-                    return False
-                s = str(render).strip()
-                try:
-                    if s.endswith("G"):  # 前端 fmtBw: 1000M -> "1G"
-                        return abs(float(s[:-1]) * 1000 - float(data_mbps)) < 1
-                    return abs(float(s.rstrip("M")) - float(data_mbps)) < 1
-                except ValueError:
-                    return False
-
-            bb_pool = [r for r in filtered if r.get("is_broadband") and r.get("plan_name")]
-            bb_sample = rng.sample(bb_pool, min(args.sample, len(bb_pool)))
-            bb_by_name: dict[str, list[str]] = {}
-            for row in bb_rows:
-                if len(row) >= 8:
-                    bb_by_name.setdefault(row[1].splitlines()[0].strip(), row)
-            bb_mismatch: list[str] = []
-            for r in bb_sample:
-                name = str(r.get("plan_name", "")).strip()
-                rendered = bb_by_name.get(name)
-                if not rendered:
-                    continue  # 宽带视图行数已全局校验，同名歧义不重复报
-                bad = []
-                if not bw_eq(r.get("broadband_mbps"), rendered[6]):
-                    bad.append(f"bw data={r.get('broadband_mbps')} render={rendered[6]}")
-                if str(r.get("access_method") or "-") != (rendered[7] or "-"):
-                    bad.append(f"access data={r.get('access_method')} render={rendered[7]}")
-                # 前端对无计费周期行显示"月付"（2026-08-11 AI 审计建议）；两侧兜底一致
-                if str(r.get("billing_period") or "月付") != str(rendered[4] or "月付"):
-                    bad.append(f"period data={r.get('billing_period')} render={rendered[4]}")
-                if bad:
-                    bb_mismatch.append(f"{name[:24]}: {'; '.join(bad)}")
-            report["checks"]["bb_sample_count"] = len(bb_sample)
-            report["checks"]["bb_sample_mismatch"] = len(bb_mismatch)
-            if bb_mismatch:
-                report["issues"].append({"severity": "warning", "check": "accuracy", "msg": f"宽带抽样 {len(bb_sample)} 条中 {len(bb_mismatch)} 条字段不一致", "detail": bb_mismatch[:5]})
-            report["sample_hit"] = sum(1 for s in report["samples"] if s["matched"])
-
+            report["tabs"] = page.locator(".view-toggle button").all_inner_texts()
+            today = datetime.now(BEIJING).date()
+            views = {view: render_rows(page, view, len(filtered)) for view in ("default", "broadband", "all")}
+            audit_views(report, filtered, views, today, args.sample, args.seed)
         except Exception as exc:
             report["issues"].append({"severity": "error", "check": "ui", "msg": f"页面渲染/扫描异常: {type(exc).__name__}: {str(exc)[:200]}"})
         finally:
@@ -383,7 +331,7 @@ def _finish(report: dict[str, Any], args: argparse.Namespace) -> int:
 审计统计:
 - 数据行数: {report.get('data_row_count')}
 - 渲染行数: {report.get('render_counts', {})}
-- 期望行数(default_show/is_broadband): {report.get('checks', {}).get('expected_rows')}
+- 期望行数（按北京当日有效期和可比月通用流量核算）: {report.get('checks', {}).get('expected_rows')}
 - 全部视图行数与数据一致: {report.get('checks', {}).get('all_view_matches_data')}
 - 抽样命中: {report.get('sample_hit')}/{len(report.get('samples', []))}
 - 宽带视图列数: {report.get('checks', {}).get('broadband_cols')}
@@ -416,4 +364,4 @@ def _finish(report: dict[str, Any], args: argparse.Namespace) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())

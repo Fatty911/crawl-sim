@@ -8,14 +8,11 @@ import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
-SPECS = {
-    "crawl-sim": ("filteredJson", 20, "array", "/tmp/cnb-baseline/baseline.json"),
-    "crawl_cars": ("latestJson", 10000, "array", "/tmp/cnb-baseline/latest.json"),
-    "crawl_laptops": ("latestJson", 50, "items", "baseline/laptops-latest.json"),
-    "crawl_ac": ("latestJson", 50, "items", "baseline/ac-latest.json"),
-    "crawl_phones": ("latestJson", 1, "array", "/tmp/phones-pages-baseline.json"),
-    "crawl_vps_promotions": ("price_history", 1, "history", "site/data/price_history.json"),
-}
+# CNB checks out every repository at /workspace. Test the actual SIM contract
+# independently of the checkout path or values read from the workflow.
+REPO = "Fatty911/crawl-sim"
+MINIMUM = 20
+TARGET = "/tmp/cnb-baseline/baseline.json"
 
 
 def baseline_stages():
@@ -33,10 +30,10 @@ def baseline_stages():
 
 def test_all_baseline_entrypoints_require_latest_complete_immutable_release():
     stages = baseline_stages()
-    assert len(stages) == (3 if ROOT.name == "crawl_cars" else 2)
+    assert len(stages) == 2
     for stage in stages:
         script = stage["script"]
-        assert "download_verified_release.py --repo Fatty911/" + ROOT.name + " --no-legacy" in script
+        assert f"download_verified_release.py --repo {REPO} --no-legacy" in script
         assert script.index("download_verified_release.py") < script.index("prepare_cnb_pages.py") < script.index("shutil.copyfile")
         assert "--manifest /tmp/cnb-verified-baseline-assets/manifest.json" in script
         assert "curl " not in script and "docs/data/latest.json" not in script
@@ -46,47 +43,40 @@ def test_all_baseline_entrypoints_require_latest_complete_immutable_release():
             subprocess.run([shell, "-n", "-c", script], check=True)
 
 
-def exercise_baseline(tmp_path, count):
-    key, minimum, shape, target_name = SPECS[ROOT.name]
+def exercise_baseline(tmp_path, count, index):
     rows = [{"identity": str(i), "source_id": str(i), "atomic_source_names": ["fixture"], "商品": "真实保留字段"}
             for i in range(count)]
-    payload = {"items": rows, "generated_at": "2026-01-01T00:00:00Z"} if shape == "items" else rows
     verified = tmp_path / "verified"
     data = verified / "data"
     data.mkdir(parents=True)
-    selected = data / ("price_history.json" if shape == "history" else "complete.json")
-    encoded = json.dumps(payload, ensure_ascii=False, indent=1).encode("utf-8")
+    selected = data / "complete.json"
+    encoded = json.dumps(rows, ensure_ascii=False, indent=1).encode("utf-8")
     selected.write_bytes(encoded)
-    files = {"latestJson": "data/complete.json", "filteredJson": "data/complete.json"}
-    if ROOT.name == "crawl-sim":
-        # The in-display subset must never substitute for the full raw baseline.
-        files["latestJson"] = "data/shown-only.json"
-        (data / "shown-only.json").write_text("[]")
+    # The in-display subset must never substitute for the full raw baseline.
+    files = {"latestJson": "data/shown-only.json", "filteredJson": "data/complete.json"}
+    (data / "shown-only.json").write_text("[]")
     (data / "manifest.json").write_text(json.dumps({"files": files}), encoding="utf-8")
-    if shape == "history":
-        (tmp_path / "state").mkdir()
-        (tmp_path / "state/history.json").write_text('[{"identity":"stale-state"}]')
-    stage = baseline_stages()[0]
+    stage = baseline_stages()[index]
     script = stage["script"].split("python - <<'PY'\n", 1)[1].split("\nPY", 1)[0]
     script = script.replace("/tmp/cnb-verified-baseline-site", verified.as_posix())
     target = tmp_path / "baseline-output.json"
-    script = script.replace(target_name, target.as_posix())
+    assert TARGET in script
+    script = script.replace(TARGET, target.as_posix())
     process = subprocess.run([sys.executable, "-c", script], cwd=tmp_path, text=True, capture_output=True)
     return process, target, encoded
 
 
-def test_verified_baseline_preserves_full_payload_bytes_identity_and_history_priority(tmp_path):
-    minimum = SPECS[ROOT.name][1]
-    process, target, expected = exercise_baseline(tmp_path, minimum)
+@pytest.mark.parametrize("index", [0, 1])
+def test_verified_baseline_preserves_full_payload_bytes_identity_and_history_priority(tmp_path, index):
+    process, target, expected = exercise_baseline(tmp_path, MINIMUM, index)
     assert process.returncode == 0, process.stderr
     assert target.read_bytes() == expected
-    if ROOT.name == "crawl_vps_promotions":
-        assert (tmp_path / "state/history.json").read_bytes() == expected
 
 
-def test_empty_or_undersized_verified_baseline_fails_instead_of_using_old_data(tmp_path):
-    minimum = SPECS[ROOT.name][1]
-    process, target, _ = exercise_baseline(tmp_path, minimum - 1)
+@pytest.mark.parametrize("index", [0, 1])
+@pytest.mark.parametrize("count", [0, MINIMUM - 1])
+def test_empty_or_undersized_verified_baseline_fails_instead_of_using_old_data(tmp_path, index, count):
+    process, target, _ = exercise_baseline(tmp_path, count, index)
     assert process.returncode != 0
     assert "verified baseline incomplete" in process.stderr
     assert not target.exists()

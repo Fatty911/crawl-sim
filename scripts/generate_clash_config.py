@@ -523,12 +523,10 @@ class ClashConfigGenerator:
                     "proxies": names,
                     "url": health_check_url,
                     "interval": 60,
+                    "lazy": False,
+                    "timeout": 7000,
+                    "expected-status": "200-399",
                     "strategy": "round-robin",
-                    "health-check": {
-                        "enable": True,
-                        "url": health_check_url,
-                        "interval": 60,
-                    },
                 },
             ],
             # Source domains must not bypass the proxy merely because they resolve

@@ -314,8 +314,45 @@ def wait_for_controller(timeout: int = 30) -> bool:
     return False
 
 
+def pool_progress(data: dict, health_url: str) -> tuple[int, int, int]:
+    """Count completed initial checks, including failures, without logging node identities."""
+    entries = data.get("proxies", {})
+    names = entries.get("BALANCE", {}).get("all", [])
+    checked = healthy = 0
+    for name in names:
+        node = entries.get(name, {})
+        stats = (node.get("extra") or {}).get(health_url) or node
+        history = stats.get("history") or []
+        if history:
+            checked += 1
+            if stats.get("alive") and 0 < history[-1].get("delay", 0) < 65535:
+                healthy += 1
+    return len(names), checked, healthy
+
+
+def wait_for_pool(health_url: str, timeout: int = 40) -> None:
+    # /version becomes available before the load balancer knows which nodes work.
+    # This is only a warm-up barrier. Always perform the original HTTPS GET afterwards.
+    deadline = time.monotonic() + timeout
+    with requests.Session() as session:
+        session.trust_env = False
+        while time.monotonic() < deadline:
+            try:
+                response = session.get("http://127.0.0.1:9090/proxies", timeout=2)
+                response.raise_for_status()
+                total, checked, healthy = pool_progress(response.json(), health_url)
+                if total and checked == total:
+                    print(f"proxy pool ready: checked={checked}/{total} healthy={healthy}", flush=True)
+                    return
+            except (requests.RequestException, TypeError, AttributeError, ValueError):
+                # Older controllers may not provide per-node history.
+                break
+            time.sleep(1)
+    print("proxy pool checks incomplete; verifying the actual target", flush=True)
+
+
 def test_local_proxy(
-    urls: list[str], max_retries: int = 3, retry_delay: int = 5
+    urls: list[str], max_retries: int = 5, retry_delay: int = 5
 ) -> bool:
     session = requests.Session()
     session.trust_env = False
@@ -392,7 +429,7 @@ def main() -> int:
     clash_config = Path(args.clash_config)
     health_check_url = os.environ.get(
         "HEALTH_CHECK_URL",
-        f"https://{urlparse(args.test_url[0]).netloc}/"
+        args.test_url[0]
         if args.test_url
         else "https://www.baidu.com/",
     )
@@ -418,6 +455,7 @@ def main() -> int:
         return unavailable(
             args.github_env, "mihomo controller did not become ready", args.require_proxy
         )
+    wait_for_pool(health_check_url)
     if not test_local_proxy(args.test_url):
         stop_and_report(process, log_path)
         return unavailable(
