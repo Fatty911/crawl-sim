@@ -24,16 +24,19 @@
 
 ## 采集、恢复和发布
 
-CNB 的手动入口与每月 7 日、22 日北京时间 04:00 的定时入口共用同一流程。四源并行，按上次验证快照中的缺口调整采集顺序，按批保存进度和完成状态。软超时会停止继续抓取，外部网络和浏览器清理可能额外耗时。
+生产采集由 AWS 的 [systemd 定时器](deploy/crawl-sim-aws.timer) 在每月 7 日、22 日北京时间 04:00 启动。手动采集使用 `systemctl start --no-block crawl-sim-aws.service`。通过 `journalctl -u crawl-sim-aws.service` 和 `/var/lib/crawl-sim/latest.json` 核对本批状态。旧 VPS cron 与 CNB 定时爬取已经退出。
 
-每家运营商的公示页分别通过代理做 HTTPS 检查。仅启动通过检查的来源，四源均不可用时终止采集。若仅需把已验证快照重算并同步到各发布端，可在手动 `api_trigger` 时显式设置 `REPLAY_VERIFIED=true`。该模式不访问运营商，保留原采集时间，清单标记 `replay: true`，仍执行全量基线和页面校验。定时任务和失败重试不会自动改成重发。
+- [AWS 协调程序](scripts/aws_sim.py) 检查部署提交与 GitHub、CNB 的 main 一致，读取已验证的全量基线及补采队列。部署目录为 `/opt/crawl-sim-releases/<提交号>`，由 `/opt/crawl-sim-current` 指向当前版本。升级时先验证代码与依赖，再切换软链接。
+- 采集使用独立的非特权账户，系统只允许回环网络。唯一出口是汽车采集专用的 Mihomo（127.0.0.1:17890），沿用机场订阅与轮换策略。启动前校验运行配置、至少两个健康节点与空组拒绝策略。移动和电信交替使用 Chromium，联通、广电并行。采集进程不持有发布凭据。
+- 每批原始数据保存在未公开的 GitHub Release 草稿。AWS 完成上传核对后，将草稿 ID、摘要和生产提交交给 CNB 的 `api_trigger`。CNB 仅负责离线合并、验收和发布。缺失批次或摘要、不同提交、超过四小时、基线已变化、四源全空时拒绝处理。显式设置 `REPLAY_VERIFIED=true` 可重发历史快照，保留原采集时间和 `replay` 标记。
+- `dispatching` 或 `upload` 表示交接未确认，先按草稿 ID、摘要与 CNB 任务核对，禁止盲目重复提交。若已进入 `processing`，再次启动同一服务只会接续核验。主站与 Cloudflare 上的 `manifest.aws` 均记录生产提交与批次摘要。
 
 1. 从完整的不可变 Release 读取上次公开全量。按运营商、地区、产品标识、适用人群、周期和渠道保留不同档位。不同证据发生冲突时保留各条记录，暂停推荐。
 2. 单源中断、缺失地区、原来至少 10 条的地区剩余不足 65% 时，保留该运营商缺失的历史记录，最长距上次核验 35 天。保留记录标为历史并退出推荐。完整采集后允许移除下架产品。四源均无有效数据时停止发布。
-3. 统一构建公开全量 `filtered.json`、推荐子集 `latest.json`、每个运营商最多 100 条的补采队列 `gaps.json`，以及记录各源数量、采集状态和文件摘要的 `manifest.json`。重发使用原始采集时间。CNB 采集与 GitHub 的重算入口共用该构建程序。
+3. 统一构建公开全量 `filtered.json`、推荐子集 `latest.json`、每个运营商最多 100 条的补采队列 `gaps.json`，以及记录各源数量、采集状态和文件摘要的 `manifest.json`。重发使用原始采集时间。CNB 处理与 GitHub 的重算入口共用该构建程序。
 4. 在本地预览站逐页核对全部资费、推荐和宽带视图，以及详情中的备案号和公示链接。部署后对照清单核对数据、页面、脚本、样式和配置。GitHub Pages 使用对应版本的站点压缩包，CNB 另外核验 Cloudflare 和镜像站点。
 
-## 本地运行
+## 本地调试（已配置 Mihomo 代理的环境）
 
 ```bash
 pip install -r requirements.txt playwright==1.61.0
@@ -50,8 +53,8 @@ python scripts/verify_pages_ui.py --site dist/preview --output dist/check.json
 node --test tests/pages_ui.test.js
 ```
 
-## 仓库 Secrets
+## 运行凭据
 
-- `PROXY_SUBSCRIPTIONS`：机场订阅（Mihomo 轮换节点）——必须
+- AWS 采集复用受管的 Mihomo 机场节点，不把订阅复制到项目。协调程序只从 systemd 凭据中读取 GitHub 与 CNB 的发布令牌。CNB 的 Codeberg 镜像发布仍使用原 `PROXY_SUBSCRIPTIONS`。
 - `ACTION_PAT`：推送/触发工作流用 PAT（默认分支直接推送）
 - AI 修复：`ZENMUX_API_KEY`（生成）、`NVIDIA_NIM_API_KEY`（评审）、`DMIT_PROXY_URL`（可选代理）

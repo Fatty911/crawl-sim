@@ -165,13 +165,13 @@ def test_release_counts_replay_and_byte_verification(tmp_path, monkeypatch):
 
 def test_all_build_entrypoints_use_the_same_gate():
     pipelines = yaml.safe_load((ROOT / ".cnb.yml").read_bytes())["main"]
-    for key in ("api_trigger", "crontab: 0 4 7,22 * *"):
-        combined = "\n".join(s.get("script", "") for s in pipelines[key][0]["stages"])
-        assert combined.index("--plan data/gaps.json") < combined.index("python scripts/crawl_unicom.py")
-        assert combined.index("verify_publish_superset.py") < combined.index("publish_github_release.py")
-        assert "prepare_pages_payload.py --data-dir data --baseline" in combined
-        assert "verify_pages_ui.py --site site" in combined and "--verify-url https://sim2" in combined
-        assert "json.dump(shown" not in combined
+    assert not any(str(key).startswith("crontab:") for key in pipelines)
+    combined = "\n".join(s.get("script", "") for s in pipelines["api_trigger"][0]["stages"])
+    assert "scripts/crawl_" not in combined and "--sim-sources" not in combined
+    assert combined.index("scripts.aws_sim_bundle") < combined.index("prepare_pages_payload.py --data-dir data --baseline")
+    assert combined.index("verify_publish_superset.py") < combined.index("publish_github_release.py")
+    assert "verify_pages_ui.py --site site" in combined and "--verify-url https://sim2" in combined
+    assert "json.dump(shown" not in combined
     for name in ("merge-and-filter", "deploy-pages"):
         workflow = (ROOT / ".github/workflows" / (name + ".yml")).read_text("utf8")
         assert "prepare_pages_payload.py" in workflow and "verify_pages_ui.py --site" in workflow

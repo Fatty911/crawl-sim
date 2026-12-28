@@ -6,6 +6,7 @@ from collections import Counter
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 
@@ -75,7 +76,7 @@ def build(directory, baseline, now):
     return rows, complete
 
 
-def stage(rows, site, complete, now, *, minimum=30, replay=False):
+def stage(rows, site, complete, now, *, minimum=30, replay=False, aws=None):
     filtered = [r for r in rows if published(r)]
     if len(filtered) < minimum:
         raise ValueError(f"too few publishable tariffs: {len(filtered)} < {minimum}")
@@ -94,6 +95,8 @@ def stage(rows, site, complete, now, *, minimum=30, replay=False):
         "staleCount": sum(bool(r.get("stale")) for r in filtered),
         "gapCount": len(queue), "files": files,
     }
+    if aws and not replay:
+        manifest["aws"] = aws
     errors = audit_payload(filtered, shown, manifest)
     if errors:
         raise ValueError(", ".join(errors))
@@ -143,7 +146,10 @@ def main():
         rows, complete = build(args.data_dir, baseline, now)
     if args.site.exists() and any(args.site.iterdir()):
         raise ValueError("site destination must be empty")
-    stage(rows, args.site, complete, now, minimum=args.min_records, replay=bool(args.input))
+    aws = None
+    if args.data_dir and os.getenv("AWS_RAW_ID"):
+        aws = {"producer": os.environ["AWS_PRODUCER_SHA"], "sha256": os.environ["AWS_RAW_SHA256"]}
+    stage(rows, args.site, complete, now, minimum=args.min_records, replay=bool(args.input), aws=aws)
 
 
 if __name__ == "__main__":

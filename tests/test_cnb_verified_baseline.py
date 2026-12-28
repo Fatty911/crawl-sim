@@ -30,7 +30,7 @@ def baseline_stages():
 
 def test_all_baseline_entrypoints_require_latest_complete_immutable_release():
     stages = baseline_stages()
-    assert len(stages) == 2
+    assert len(stages) == 1
     for stage in stages:
         script = stage["script"]
         assert f"download_verified_release.py --repo {REPO} --no-legacy" in script
@@ -43,7 +43,7 @@ def test_all_baseline_entrypoints_require_latest_complete_immutable_release():
             subprocess.run([shell, "-n", "-c", script], check=True)
 
 
-def exercise_baseline(tmp_path, count, index):
+def exercise_baseline(tmp_path, count):
     rows = [{"identity": str(i), "source_id": str(i), "atomic_source_names": ["fixture"], "商品": "真实保留字段"}
             for i in range(count)]
     verified = tmp_path / "verified"
@@ -56,7 +56,7 @@ def exercise_baseline(tmp_path, count, index):
     files = {"latestJson": "data/shown-only.json", "filteredJson": "data/complete.json"}
     (data / "shown-only.json").write_text("[]")
     (data / "manifest.json").write_text(json.dumps({"files": files}), encoding="utf-8")
-    stage = baseline_stages()[index]
+    stage, = baseline_stages()
     script = stage["script"].split("python - <<'PY'\n", 1)[1].split("\nPY", 1)[0]
     script = script.replace("/tmp/cnb-verified-baseline-site", verified.as_posix())
     target = tmp_path / "baseline-output.json"
@@ -66,17 +66,15 @@ def exercise_baseline(tmp_path, count, index):
     return process, target, encoded
 
 
-@pytest.mark.parametrize("index", [0, 1])
-def test_verified_baseline_preserves_full_payload_bytes_identity_and_history_priority(tmp_path, index):
-    process, target, expected = exercise_baseline(tmp_path, MINIMUM, index)
+def test_verified_baseline_preserves_full_payload_bytes_identity_and_history_priority(tmp_path):
+    process, target, expected = exercise_baseline(tmp_path, MINIMUM)
     assert process.returncode == 0, process.stderr
     assert target.read_bytes() == expected
 
 
-@pytest.mark.parametrize("index", [0, 1])
 @pytest.mark.parametrize("count", [0, MINIMUM - 1])
-def test_empty_or_undersized_verified_baseline_fails_instead_of_using_old_data(tmp_path, index, count):
-    process, target, _ = exercise_baseline(tmp_path, count, index)
+def test_empty_or_undersized_verified_baseline_fails_instead_of_using_old_data(tmp_path, count):
+    process, target, _ = exercise_baseline(tmp_path, count)
     assert process.returncode != 0
     assert "verified baseline incomplete" in process.stderr
     assert not target.exists()

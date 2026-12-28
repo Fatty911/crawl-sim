@@ -1,4 +1,4 @@
-"""Verify the local controller, HTTPS targets and independent CNB crawl gates."""
+"""Verify the local controller, HTTPS targets and the data-only CNB boundary."""
 from pathlib import Path
 import subprocess
 from unittest.mock import MagicMock, patch
@@ -70,25 +70,17 @@ def test_each_source_is_verified_independently():
         assert set(runtime.check_operators().values()) == {"false"}
 
 
-def test_cnb_only_launches_verified_operators_and_never_crawls_on_replay(tmp_path):
+def test_cnb_requires_a_batch_or_explicit_replay(tmp_path):
     workflow = yaml.safe_load((Path(__file__).parents[1] / ".cnb.yml").read_bytes())["main"]
-    config = tmp_path / "proxy.sh"
-    config.write_bytes(b"export PROXY_ENABLED=true SIM_READY_TELECOM=true SIM_READY_UNICOM=true "
-                       b"SIM_READY_BROADNET=false SIM_READY_MOBILE=false\n")
-    for mode in ("api_trigger", "crontab: 0 4 7,22 * *"):
-        stages = {stage["name"]: stage["script"] for stage in workflow[mode][0]["stages"]}
-        assert "--require-proxy --sim-sources" in stages["启动Mihomo代理"]
-        prefix = 'python() { echo "$1" >> launched; }\n'
-        script = prefix + stages["爬取-四源并行"].replace("/tmp/proxy.sh", "./proxy.sh")
-        launched = tmp_path / "launched"
-        subprocess.run(["sh", "-c", "export REPLAY_VERIFIED=false\n" + script], cwd=tmp_path,
-                       capture_output=True, timeout=15, check=True)
-        assert sorted(launched.read_text().splitlines()) == ["scripts/crawl_telecom.py", "scripts/crawl_unicom.py"]
-        launched.unlink()
-        if mode == "api_trigger":
-            subprocess.run(["sh", "-c", "export REPLAY_VERIFIED=true\n" + script], cwd=tmp_path,
-                           capture_output=True, timeout=15, check=True)
-            assert not launched.exists()
-            assert "--input /tmp/cnb-baseline/baseline.json" in stages["合并-校验-保留基线"]
-        else:
-            assert "REPLAY_VERIFIED" not in script
+    stages = {stage["name"]: stage["script"] for stage in workflow["api_trigger"][0]["stages"]}
+    assert not any("scripts/crawl_" in s for s in stages.values())
+    assert "--input /tmp/cnb-baseline/baseline.json" in stages["合并-校验-保留基线"]
+    script = stages["检查发布输入"]
+    for values, ok in [
+        ("", False), ("REPLAY_VERIFIED=true", True),
+        ("REPLAY_VERIFIED=true AWS_RAW_ID=123", False), ("AWS_RAW_ID=123", False),
+        ("AWS_RAW_ID=123 AWS_RAW_SHA256=x AWS_PRODUCER_SHA=y", True),
+    ]:
+        case = "unset AWS_RAW_ID AWS_RAW_SHA256 AWS_PRODUCER_SHA REPLAY_VERIFIED\n" + values + "\n" + script
+        result = subprocess.run(["sh", "-c", case], cwd=tmp_path, capture_output=True, timeout=15)
+        assert (result.returncode == 0) == ok

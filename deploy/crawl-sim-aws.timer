@@ -1,0 +1,11 @@
+[Unit]
+Description=Collect SIM tariffs twice a month on AWS (Beijing time)
+
+[Timer]
+OnCalendar=*-*-07,22 04:00:00 Asia/Shanghai
+Unit=crawl-sim-aws.service
+AccuracySec=30s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

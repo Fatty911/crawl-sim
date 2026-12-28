@@ -1,0 +1,21 @@
+[Unit]
+Description=AWS SIM tariff collection and verified handoff
+After=network-online.target crawl-cars-mihomo.service
+Wants=network-online.target
+Requires=crawl-cars-mihomo.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/crawl-sim-current
+StateDirectory=crawl-sim
+StateDirectoryMode=0711
+UMask=0077
+LoadCredential=delivery:/root/.secrets/crawl-secrets/env.yml
+ExecStart=/opt/crawl-sim-runtime/venv/bin/python -B -u -m scripts.aws_sim
+TimeoutStartSec=60min
+MemoryMax=384M
+TasksMax=32
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+NoNewPrivileges=true
