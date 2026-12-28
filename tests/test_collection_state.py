@@ -150,3 +150,58 @@ def test_elapsed_budget_stops_before_new_http_request(tmp_path):
     assert state.collect(lambda c: crawl_unicom.post(session, "path", {}, c)) == 3
     assert not session.post.called
     assert json.loads(state.status.read_bytes())["reason"] == "timeout"
+
+
+def test_telecom_published_totals_and_explicit_empty_category(tmp_path, monkeypatch):
+    state = collection(tmp_path, crawl_telecom.SOURCE)
+    browser = Mock()
+    page = browser.new_context.return_value.new_page.return_value
+    clicks = []
+
+    def evaluate(script, arg=None):
+        if arg:
+            clicks.append(arg)
+            return True
+        empty = len(clicks) >= 5 and clicks[-1] == "套餐"
+        if script == crawl_telecom.COUNT_JS:
+            return 0 if empty else 1
+        if script == crawl_telecom.EXTRACT_JS:
+            return [] if empty else [f"测试套餐\n方案编号：{len(clicks)}\n资费标准：59元/月"]
+        return False
+
+    monkeypatch.setattr(crawl_telecom, "wait_for_content", lambda *args: True)
+    monkeypatch.setattr(crawl_telecom, "new_browser", lambda _: browser)
+    page.evaluate.side_effect = evaluate
+    assert state.collect(lambda c: crawl_telecom.run(None, c)) == 0
+    assert len(state.rows) == 3 and not state.issues
+    assert not page.mouse.wheel.called
+
+
+def test_mobile_reopens_failed_navigation_with_the_same_proxy(tmp_path, monkeypatch):
+    import asyncio
+    import sys
+    from unittest.mock import AsyncMock
+    from types import SimpleNamespace
+
+    browser = AsyncMock()
+    manager = AsyncMock()
+    manager.__aenter__.return_value.chromium.launch.return_value = browser
+    monkeypatch.setitem(sys.modules, "playwright.async_api", SimpleNamespace(async_playwright=lambda: manager))
+    monkeypatch.setattr(crawl_mobile, "proxy_server", lambda: "http://127.0.0.1:17890")
+    pages = [AsyncMock(), AsyncMock()]
+    for page in pages:
+        page.url = crawl_mobile.URL
+        tab = Mock()
+        tab.first.wait_for = AsyncMock()
+        tab.first.get_attribute = AsyncMock(return_value="range-tab active")
+        page.locator = Mock(return_value=tab)
+        tab.filter.return_value = tab
+        page.evaluate = AsyncMock(side_effect=lambda script: "scrollY" in script)
+    pages[0].wait_for_function.side_effect = TimeoutError()
+    browser.new_context.return_value.new_page.side_effect = pages
+    monkeypatch.setattr(crawl_mobile, "extract_cards", AsyncMock(return_value=["测试\n方案编号：T1\n资费标准：30元/月"]))
+    state = collection(tmp_path, crawl_mobile.SOURCE)
+    asyncio.run(crawl_mobile.run(state))
+    assert len(state.rows) == 2 and browser.new_context.await_count == 2
+    assert all(call.kwargs["proxy"]["server"] == "http://127.0.0.1:17890"
+               for call in browser.new_context.await_args_list)

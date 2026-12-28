@@ -127,3 +127,16 @@ def test_ambiguous_dispatch_is_recorded_before_post(tmp_path, monkeypatch):
     assert dispatch.call_count == 1
     assert dispatch.call_args.args[2]["env"]["AWS_RAW_SHA256"] == bundle.sha256(body)
     assert api.upload.call_count == 1
+
+
+def test_only_a_confirmed_optional_mirror_failure_can_enter_primary_readback():
+    stages = [{"name": n, "status": "success"} for n in
+              ["合并-校验-保留基线", "推送数据到GitHub Release", "发布到Cloudflare Pages", "线上验收"]]
+    stages.append({"name": "发布到Codeberg Pages", "status": "error"})
+    result = {"pipelinesStatus": {"one": {"stages": stages}}}
+    assert aws_sim.mirror_only_failure(result)
+    stages[3]["status"] = "skipped"
+    assert not aws_sim.mirror_only_failure(result)
+    stages[3]["status"] = "error"
+    assert not aws_sim.mirror_only_failure(result)
+    assert not aws_sim.mirror_only_failure({})

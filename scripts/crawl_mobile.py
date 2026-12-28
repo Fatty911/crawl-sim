@@ -182,49 +182,42 @@ async def run(state: Collection) -> list[dict[str, Any]]:
         if proxy:
             ctx_kwargs["proxy"] = {"server": proxy}
             print("  using configured proxy for playwright")
-        ctx = await browser.new_context(**ctx_kwargs)
-        page = await ctx.new_page()
-        # mobile page via airport nodes may render an empty shell on some nodes;
-        # retry with fresh page loads (mihomo rotates node between attempts)
-        loaded = False
-        for attempt in range(4):
-            try:
-                await page.goto(URL, wait_until="domcontentloaded", timeout=60000)
-                await page.wait_for_timeout(25000)
-                loaded = True
-                break
-            except Exception as exc:
-                print(f"  goto attempt {attempt + 1} failed: {type(exc).__name__}")
-                await page.wait_for_timeout(8000)
-        if not loaded:
-            raise RuntimeError("mobile page unreachable via proxy after retries")
-        page_url = page.url
-        page_title = await page.title()
-        print(f"  mobile page title={page_title[:60]}")
-        if "tariffZonePers" not in page_url:
-            state.issue("unexpected_redirect")
-            await browser.close()
-            return state.rows
-
+        ctx = page = None
         tabs = [("全网资费", "全国"), ("北京资费", "北京")]
         for range_tab, region in sorted(tabs, key=lambda t: state.region_priority(t[1])):
             seen = set()
             start = len(state.rows)
             for tab_attempt in range(3):
-                clicked = await page.evaluate(
-                    """(label) => {
-                        const els = [...document.querySelectorAll('.range-tab')];
-                        const t = els.find(e => (e.innerText||'').trim() === label);
-                        if (!t) return false;
-                        t.click();
-                        return true;
-                    }""",
-                    range_tab,
-                )
-                if not clicked:
-                    await page.wait_for_timeout(2000)
+                try:
+                    if not page or tab_attempt:
+                        # A successful navigation may still leave the tariff XHR timed out.
+                        # Re-open a fresh context within the same proxy and total budget.
+                        if ctx:
+                            await ctx.close()
+                        ctx = await browser.new_context(**ctx_kwargs)
+                        page = await ctx.new_page()
+                        await page.goto(URL, wait_until="domcontentloaded", timeout=40000)
+                        if "tariffZonePers" not in page.url:
+                            raise ValueError("unexpected redirect")
+                        await page.locator(".range-tab").first.wait_for(timeout=30000)
+                    tab = page.locator(".range-tab").filter(has_text=range_tab)
+                    if "active" not in (await tab.first.get_attribute("class", timeout=5000) or "").split():
+                        await tab.first.click(timeout=30000)
+                        await page.wait_for_timeout(2500)
+                    await page.wait_for_function(
+                        """label => {
+                            const selected = [...document.querySelectorAll('.range-tab.active')]
+                                .some(e => e.innerText.trim() === label);
+                            const busy = [...document.querySelectorAll('.loadFreeCont')]
+                                .some(e => e.getClientRects().length);
+                            return selected && !busy &&
+                              (document.querySelector('.tariff-item-container') ||
+                               document.body.innerText.includes('未找到符合条件'));
+                        }""", arg=range_tab, timeout=36000)
+                except Exception as exc:
+                    print(f"  {range_tab} load attempt {tab_attempt + 1}: {type(exc).__name__}")
+                    page = None
                     continue
-                await page.wait_for_timeout(8000)
                 # 页面初始可能处于“未找到符合条件”空状态（实测 2026-08-11），
                 # 仅在列表为空时点击 资费类型=套餐 触发加载；列表已有卡则不点
                 # （避免把流量包过滤掉——默认“全部”含流量包）

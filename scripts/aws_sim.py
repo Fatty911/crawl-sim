@@ -204,6 +204,17 @@ def submit(api, token, path, producer):
     return state
 
 
+def mirror_only_failure(result):
+    pipelines = list(result.get("pipelinesStatus", {}).values())
+    if len(pipelines) != 1:
+        return False
+    stages = pipelines[0]["stages"]
+    failed = {s["name"] for s in stages if s["status"] in ("error", "failed", "cancel", "cancelled", "canceled")}
+    passed = {s["name"] for s in stages if s["status"] == "success"}
+    return (failed == {"发布到Codeberg Pages"} and
+            {"合并-校验-保留基线", "推送数据到GitHub Release", "发布到Cloudflare Pages", "线上验收"} <= passed)
+
+
 def monitor(token, state):
     deadline = time.monotonic() + 1500
     while time.monotonic() < deadline:
@@ -212,23 +223,32 @@ def monitor(token, state):
             result = cnb(token, "build/status/" + state["sn"])
         except requests.RequestException:
             continue
-        if result["status"] in {"error", "failed", "cancel", "canceled", "cancelled"}:
+        mirror_failed = result["status"] in {"error", "failed"} and mirror_only_failure(result)
+        if not mirror_failed and result["status"] in {"error", "failed", "cancel", "canceled", "cancelled"}:
             state["phase"] = "failed"
             save(state)
             raise RuntimeError("CNB processing failed: " + state["sn"])
-        if result["status"] != "success":
+        if result["status"] != "success" and not mirror_failed:
             continue
+        manifests = []
         for url in ("https://sim.jiucai.eu.org/", "https://sim2.jiucai.eu.org/"):
             try:
                 manifest = requests.get(url + "data/manifest.json", headers={"Cache-Control": "no-cache"},
                                         params={"batch": state["sha256"]}, timeout=25).json()
             except (requests.RequestException, ValueError):
                 break
-            if (manifest.get("replay") is not False or
+            if (manifest.get("replay") is not False or manifest.get("aws", {}).get("producer") != state["producer"] or
                     manifest.get("aws", {}).get("sha256") != state["sha256"]):
                 break
+            manifests.append(manifest)
         else:
-            state.update(phase="verified", observed=manifest["observedAt"], count=manifest["rowCount"])
+            if manifests[0] != manifests[1]:
+                continue
+            if mirror_failed:
+                print("WARNING: Codeberg failed; GitHub and Cloudflare verified")
+            state.update(phase="verified_primary" if mirror_failed else "verified",
+                         observed=manifest["observedAt"], count=manifest["rowCount"],
+                         cnb_status=result["status"], codeberg_failed=mirror_failed)
             save(state)
             print("verified AWS release on both hosts", state["observed"], state["count"])
             return

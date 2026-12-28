@@ -60,11 +60,22 @@ def wait_for_content(page, timeout_s: int = 150) -> bool:
     return False
 
 
+COUNT_JS = r"""() => {
+    const text = document.body.innerText || '';
+    const hit = text.match(/本分类下共\s*(\d+)\s*条资费信息/);
+    if (!hit) return null;
+    const total = Number(hit[1]);
+    if (!total && !text.includes('筛选无结果')) return null;
+    return total;
+}"""
+
+
 EXTRACT_JS = """() => {
         const out = [];
         const seen = new Set();
         const all = [...document.querySelectorAll('div,section,li')];
         for (const el of all) {
+        if (!(el.textContent || '').includes('方案编号')) continue;
             const t = (el.innerText || '').trim();
             if (!t.includes('方案编号')) continue;
             if ((t.match(/方案编号/g) || []).length !== 1) continue;
@@ -270,6 +281,11 @@ def run(playwright, state: Collection) -> list[dict[str, Any]]:
                 safe_eval("() => window.scrollTo(0, 0)")
                 start = len(state.rows)
                 stable = 0
+                # 147 cards on the Beijing page span >100,000px. The DOM can
+                # already contain the full list well before the scroll limit.
+                expected = safe_eval(COUNT_JS)
+                if type(expected) is not int or expected < 0:
+                    expected = None
                 for _ in range(25):
                     cards = safe_eval(EXTRACT_JS)
                     if cards is None:
@@ -277,6 +293,12 @@ def run(playwright, state: Collection) -> list[dict[str, Any]]:
                         break
                     before = len(seen)
                     state.cards(cards, seen, region, parse_card, category=tab, plan_type=plan_type)
+                    if expected is not None and len(state.rows) - start == expected:
+                        numbers = {r.get("report_no") for r in state.rows[start:]}
+                        if (len(numbers) == expected and all(numbers) and
+                                (expected or not cards) and safe_eval(COUNT_JS) == expected):
+                            print(f"  {region}/{tab}: confirmed {expected} distinct filings")
+                            break
                     bottom = safe_eval("() => window.scrollY + innerHeight >= document.documentElement.scrollHeight - 2")
                     stable = stable + 1 if bottom and len(seen) == before else 0
                     if stable >= 3:
@@ -286,7 +308,9 @@ def run(playwright, state: Collection) -> list[dict[str, Any]]:
                 else:
                     state.issue(f"scroll_limit:{region}/{tab}")
                 print(f"  {region}/{tab}: {len(state.rows) - start} cards")
-                if len(state.rows) == start:
+                if expected is not None and len(state.rows) - start != expected:
+                    state.issue(f"count_mismatch:{region}/{tab}")
+                elif len(state.rows) == start and expected != 0:
                     state.issue(f"empty_category:{region}/{tab}")
         return state.rows
     finally:
