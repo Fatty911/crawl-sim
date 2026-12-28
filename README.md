@@ -24,7 +24,7 @@
 
 ## 采集、恢复和发布
 
-生产采集由 AWS 的 [systemd 定时器](deploy/crawl-sim-aws.timer) 在每月 7 日、22 日北京时间 04:00 启动。手动采集使用 `systemctl start --no-block crawl-sim-aws.service`。通过 `journalctl -u crawl-sim-aws.service` 和 `/var/lib/crawl-sim/latest.json` 核对本批状态。旧 VPS cron 与 CNB 定时爬取已经退出。
+生产采集由 AWS 的 [systemd 定时器](deploy/crawl-sim-aws.timer) 在每月 7 日、22 日北京时间 **09:30–10:30** 之间随机启动一次，时间以 10:00 为中心，每次重新抽取。若关机错过当次采集，开机时不自动补跑，避免夜间启动。手动采集使用 `systemctl start --no-block crawl-sim-aws.service`。通过 `journalctl -u crawl-sim-aws.service` 和 `/var/lib/crawl-sim/latest.json` 核对本批状态。旧 VPS cron 与 CNB 定时爬取已经退出。
 
 - [AWS 协调程序](scripts/aws_sim.py) 检查部署提交与 GitHub、CNB 的 main 一致，读取已验证的全量基线及补采队列。部署目录为 `/opt/crawl-sim-releases/<提交号>`，由 `/opt/crawl-sim-current` 指向当前版本。升级时先验证代码与依赖，再切换软链接。
 - 采集使用独立的非特权账户，系统只允许回环网络。唯一出口是汽车采集专用的 Mihomo（127.0.0.1:17890），沿用机场订阅与轮换策略。启动前校验运行配置、至少两个健康节点与空组拒绝策略。移动和电信交替使用 Chromium，联通、广电并行。采集进程不持有发布凭据。

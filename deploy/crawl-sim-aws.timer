@@ -2,10 +2,14 @@
 Description=Collect SIM tariffs twice a month on AWS (Beijing time)
 
 [Timer]
-OnCalendar=*-*-07,22 04:00:00 Asia/Shanghai
+# Centre the one-sided delay on 10:00 Beijing time, drawing anew for each run.
+OnCalendar=*-*-07,22 09:30:00 Asia/Shanghai
+RandomizedDelaySec=60min
+FixedRandomDelay=no
 Unit=crawl-sim-aws.service
-AccuracySec=30s
-Persistent=true
+AccuracySec=1us
+# Do not start a missed run on a nighttime boot.
+Persistent=false
 
 [Install]
 WantedBy=timers.target
